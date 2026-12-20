@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { ROOT_NAME, ELEGANT_NAME } from './consts';
 
 import { RemoteFileSystemProvider, VirtualFileSystem } from './core/remoteFileSystemProvider';
+import { registerAgentEditing } from './core/agentEditing';
 import { ProjectManagerProvider } from './core/projectManagerProvider';
 import { PdfViewEditorProvider } from './core/pdfViewEditorProvider';
 import { CompileManager } from './compile/compileManager';
@@ -14,6 +15,7 @@ export function activate(context: vscode.ExtensionContext) {
     // Register: [core] RemoteFileSystemProvider
     const remoteFileSystemProvider = new RemoteFileSystemProvider(context);
     activeRemoteFileSystemProvider = remoteFileSystemProvider;
+    context.subscriptions.push(registerAgentEditing(remoteFileSystemProvider));
     context.subscriptions.push( ...remoteFileSystemProvider.triggers );
 
     // Register: [core] ProjectManagerProvider on Activitybar

@@ -345,6 +345,8 @@ type EditorDocumentBase = {
     providerStat?: ProviderDocumentStat,
     causality: RealtimeEditorBridgeState,
     historyCausality?: HistoryRealtimeEditorBridgeState,
+    /** Same-window editor with no outstanding operation when the transport dropped. */
+    reconnect?: {documentVersion: number, dirty: boolean},
     /** Survives proven save commits, but not reloads or invalidation. In memory only. */
     saveLineage?: object,
 };
@@ -353,6 +355,7 @@ type PendingRemoteEditorTransaction = {
     document: vscode.TextDocument,
     active: EditorDocumentBase,
     transaction: RemoteEditorTransaction,
+    targetVersion: number,
     consumed: boolean,
 };
 
@@ -361,6 +364,7 @@ type PreparedLiveRemoteEditorUpdate = {
     document: vscode.TextDocument,
     active: EditorDocumentBase,
     transaction: RemoteEditorTransaction,
+    catchupVersion?: number,
     delivery: 'workspace-edit' | 'provider-refresh',
     cleanRefresh?: PendingCleanEditorRefresh,
 };
@@ -392,6 +396,7 @@ type PendingHistoryCleanEditorRefresh = {
     nextRemoteSnapshot: HistoryJsonValue,
     nextRemoteContent: string,
     candidateContents: Set<string>,
+    lastProviderRead?: string,
 };
 
 type PreparedHistoryRemoteEditorUpdate = {
@@ -848,6 +853,8 @@ export class VirtualFileSystem extends vscode.Disposable {
                         'initial-project',
                         this.origin,
                     );
+                } else {
+                    this.rejoinOpenEditors(connectionGeneration);
                 }
                 return project;
             } catch (error) {
@@ -1073,6 +1080,7 @@ export class VirtualFileSystem extends vscode.Disposable {
 
     private invalidateEditorBase(active: EditorDocumentBase): void {
         active.saveLineage = undefined;
+        active.reconnect = undefined;
         active.causality = {...active.causality, valid: false};
         if (active.historyCausality) {
             active.historyCausality = {...active.historyCausality, valid: false};
@@ -1264,6 +1272,7 @@ export class VirtualFileSystem extends vscode.Disposable {
         document: vscode.TextDocument,
         doc: DocumentEntity,
         content: string,
+        providerRead = true,
     ): boolean {
         const bufferId = this.editorBufferIds.get(document);
         const pending = bufferId ? this.cleanEditorRefreshMap().get(bufferId) : undefined;
@@ -1324,7 +1333,8 @@ export class VirtualFileSystem extends vscode.Disposable {
             && sender.generation === historyPending.transaction.socketGeneration,
         );
         const matched = legacyMatches ? pending : historyMatches ? historyPending : undefined;
-        if (matched) {
+        if (matched && providerRead) {
+            if (historyMatches && historyPending) { historyPending.lastProviderRead = content; }
             const recent = [...matched.candidateContents].at(-1);
             matched.candidateContents.clear();
             [
@@ -1438,12 +1448,17 @@ export class VirtualFileSystem extends vscode.Disposable {
             return;
         }
         const active = this.activeEditorBases.get(buffer.bufferId);
+        if (active?.reconnect && this.resumeRejoinedEditor(buffer, active)) { return; }
+        const bridge = active?.historyCausality ?? active?.causality;
         if (active
             && active.identity.docId === ticket.docId
             && active.version === ticket.version
             && active.content === ticket.content
-            && active.causality.valid
-            && active.causality.socketGeneration === ticket.socketGeneration) {
+            && bridge?.valid
+            && bridge.socketGeneration === ticket.socketGeneration
+            && bridge.documentVersion === document.version
+            && bridge.editorContent === ticket.content
+            && bridge.remoteVersion === ticket.version) {
             this.pendingReadTickets.delete(buffer.resourceKey);
             return;
         }
@@ -1583,6 +1598,7 @@ export class VirtualFileSystem extends vscode.Disposable {
             historyCausality,
         });
         this.cleanEditorRefreshMap().delete(bufferId);
+        this.historyCleanEditorRefreshMap().delete(bufferId);
         authoritative.localCache = ticket.content;
         discardCandidate();
         return true;
@@ -1690,6 +1706,121 @@ export class VirtualFileSystem extends vscode.Disposable {
         return true;
     }
 
+    private rebaseTypingDuringRefresh(
+        buffer: EditorBufferState,
+        refresh: PendingCleanEditorRefresh,
+        changes: readonly vscode.TextDocumentContentChangeEvent[],
+    ): boolean {
+        const {document, docId, bufferId, resourceKey} = buffer;
+        const {active, nextRemoteVersion, nextRemoteContent} = refresh;
+        const state = active.causality;
+        const ledger = this.remoteDocumentCausality.get(docId);
+        if (!this.bufferMatchesIncarnation(buffer) || !ledger?.valid
+            || ledger.epoch !== state.remoteEpoch || ledger.socketGeneration !== state.socketGeneration
+            || ledger.headVersion !== nextRemoteVersion || ledger.headContent !== nextRemoteContent
+            || ledger.anchorVersion > state.remoteVersion || nextRemoteVersion <= state.remoteVersion
+            || this.currentSenderWitness()?.generation !== state.socketGeneration
+            || !this.documentMatchesAuthority(this.currentDocument(docId), nextRemoteVersion, nextRemoteContent)
+            || this.remoteUpdateQueueMap().has(docId) || this.pendingDocumentUpdates.has(bufferId)
+            || refresh.candidateContents.has(document.getText())) { return false; }
+        const local = recordLocalEditorChange(state, document.version, changes, document.getText());
+        if (!local.valid || !local.pendingOperations.length) { return false; }
+        const remoteUpdates = [];
+        for (let version = state.remoteVersion; version < nextRemoteVersion; ++version) {
+            const operations = ledger.updates.get(version);
+            if (!operations) { return false; }
+            remoteUpdates.push({version, operations});
+        }
+        // Check disjointness at every revision, then replay the
+        // same operations through the editor bridge before changing any text.
+        const result = prepareProvenDocumentUpdate(
+            {version: state.remoteVersion, content: state.remoteContent, pendingWrite: false},
+            nextRemoteVersion, nextRemoteContent, local.editorContent,
+            {localOperations: local.localOperations, remoteUpdates},
+        );
+        if (result.status !== 'ready') { return false; }
+        let transaction: RemoteEditorTransaction;
+        try {
+            transaction = prepareRemoteEditorTransaction(local, randomUUID(), state.remoteVersion,
+                remoteUpdates.flatMap(update => update.operations));
+        } catch {
+            return false;
+        }
+        if (!transaction.expectedChange || transaction.nextRemoteContent !== nextRemoteContent
+            || transaction.nextEditorContent !== result.prepared.mergedContent) { return false; }
+        this.cleanEditorRefreshMap().delete(bufferId);
+        this.pendingReadTickets.delete(resourceKey);
+        this.boundReadCandidates.delete(bufferId);
+        active.causality = local;
+        this.observeTextDocument(document);
+        const barrier = this.installDocumentUpdateBarrier(docId);
+        void this.applyPreparedRemoteEditorUpdate({
+            bufferId, document, active, transaction, delivery: 'workspace-edit', catchupVersion: nextRemoteVersion,
+        }).catch(() => this.invalidateEditorBase(active)).finally(barrier.release);
+        return true;
+    }
+
+    private historyWriteDescriptor(
+        document: vscode.TextDocument, history: HistoryRealtimeEditorBridgeState,
+    ): HistoryEditorWriteDescriptor {
+        const tracked = this.permissionsLevel === 'review'
+            || vscode.workspace.getConfiguration(ROOT_NAME, document.uri).get<boolean>('trackChanges.enabled', false);
+        const current = history.pendingWriteDescriptor ?? history.inflightWriteDescriptor;
+        if (current?.kind === (tracked ? 'tracked-write' : 'plain-write')) { return current; }
+        return tracked ? {
+            kind: 'tracked-write', tracking: {userId: this.userId, ts: new Date().toISOString()},
+        } : {kind: 'plain-write'};
+    }
+
+    // A keystroke can reach the still-clean base before the host consumes
+    // FileChangeType.Changed. Only a distinct edit on that exact version can
+    // switch to the dirty-editor path. Replay the original OT, not a text diff.
+    private rebaseTypingDuringHistoryRefresh(
+        refresh: PendingHistoryCleanEditorRefresh,
+        changes: readonly vscode.TextDocumentContentChangeEvent[],
+    ): boolean {
+        const {active, document, docId, bufferId, transaction} = refresh;
+        const history = active.historyCausality;
+        const buffer = this.editorBuffers.get(bufferId);
+        const remote = transaction.expectedChange;
+        const change = changes[0];
+        if (!history || !buffer || !this.bufferMatchesIncarnation(buffer)
+            || changes.length !== 1 || !remote || document.version !== history.documentVersion + 1
+            || refresh.candidateContents.has(document.getText())
+            || this.remoteUpdateQueueMap().has(docId) || this.pendingDocumentUpdates.has(bufferId)
+            || !(change.rangeOffset + change.rangeLength < remote.rangeOffset
+                || remote.rangeOffset + remote.rangeLength < change.rangeOffset)) {
+            return false;
+        }
+        try {
+            const local = recordHistoryLocalEditorChange(
+                history, document.version, changes, document.getText(), this.historyWriteDescriptor(document, history),
+            );
+            if (!local.valid || local.pending === undefined) { return false; }
+            const rebased = prepareHistoryRemoteEditorCatchupTransaction(
+                local, randomUUID(), refresh.nextRemoteVersion,
+                transaction.transformed.editorOperations, refresh.nextRemoteSnapshot,
+            );
+            const expectedOffset = remote.rangeOffset + (change.rangeOffset < remote.rangeOffset
+                ? change.text.length - change.rangeLength : 0);
+            if (rebased.expectedChange?.rangeOffset !== expectedOffset
+                || rebased.expectedChange.rangeLength !== remote.rangeLength
+                || rebased.expectedChange.text !== remote.text) { return false; }
+            this.historyCleanEditorRefreshMap().delete(bufferId);
+            this.pendingReadTickets.delete(buffer.resourceKey);
+            this.boundReadCandidates.delete(bufferId);
+            active.historyCausality = local;
+            this.observeTextDocument(document);
+            const barrier = this.installDocumentUpdateBarrier(docId);
+            void this.applyPreparedHistoryRemoteEditorUpdate({
+                bufferId, document, active, transaction: rebased, delivery: 'workspace-edit',
+            }, false).catch(() => this.invalidateEditorBase(active)).finally(barrier.release);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
     observeChangedTextDocument(event: vscode.TextDocumentChangeEvent) {
         const document = event.document;
         const bufferId = this.editorBufferIds.get(document);
@@ -1706,6 +1837,12 @@ export class VirtualFileSystem extends vscode.Disposable {
         }
         const buffer = this.observeEditorBuffer(document);
         const active = buffer ? this.activeEditorBases.get(buffer.bufferId) : undefined;
+        if (buffer && active?.reconnect) {
+            if (this.resumeRejoinedEditor(buffer, active)) { return; }
+            if (document.isDirty && event.contentChanges.length > 0) {
+                active.reconnect = undefined;
+            }
+        }
         if (active) {
             const sender = this.currentSenderWitness();
             const changes = event.contentChanges.map(change => ({
@@ -1752,7 +1889,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                     } catch {
                         current = undefined;
                     }
-                    const cleanRefreshStillBound = history.valid
+                    const sameRefresh = history.valid
                         && history.authority === 'ready'
                         && pendingHistoryClean.bufferId === buffer!.bufferId
                         && pendingHistoryClean.docId === active.identity.docId
@@ -1763,10 +1900,8 @@ export class VirtualFileSystem extends vscode.Disposable {
                         && transaction.baseRemoteVersion === history.remoteVersion
                         && transaction.beforeDocumentVersion === history.documentVersion
                         && transaction.beforeEditorContent === history.editorContent
-                        && !document.isDirty
                         && Number.isSafeInteger(document.version)
                         && document.version >= history.documentVersion
-                        && pendingHistoryClean.candidateContents.has(document.getText())
                         && history.inflightWire === undefined
                         && history.inflightView === undefined
                         && history.inflightToken === undefined
@@ -1776,6 +1911,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                         && current !== undefined
                         && current._id === pendingHistoryClean.docId
                         && current.otType === 'history-ot'
+                        && current.historyOtEpoch === history.remoteEpoch
                         && current.version === pendingHistoryClean.nextRemoteVersion
                         && current.remoteCache === pendingHistoryClean.nextRemoteContent
                         && current.historyOtSnapshot !== undefined
@@ -1783,6 +1919,11 @@ export class VirtualFileSystem extends vscode.Disposable {
                             current.historyOtSnapshot,
                             pendingHistoryClean.nextRemoteSnapshot,
                         );
+                    if (sameRefresh && document.isDirty && this.rebaseTypingDuringHistoryRefresh(
+                        pendingHistoryClean, event.contentChanges,
+                    )) { return; }
+                    const cleanRefreshStillBound = sameRefresh && !document.isDirty
+                        && pendingHistoryClean.candidateContents.has(document.getText());
                     const cleanRefreshComplete = cleanRefreshStillBound
                         && document.version > history.documentVersion
                         && document.getText() === pendingHistoryClean.nextRemoteContent;
@@ -1827,25 +1968,13 @@ export class VirtualFileSystem extends vscode.Disposable {
                         documentVersion: document.version,
                     };
                 } else {
-                    const tracked = this.permissionsLevel === 'review'
-                        || vscode.workspace.getConfiguration(ROOT_NAME, document.uri)
-                            .get<boolean>('trackChanges.enabled', false);
-                    const currentDescriptor = history.pendingWriteDescriptor
-                        ?? history.inflightWriteDescriptor;
-                    const descriptor: HistoryEditorWriteDescriptor = currentDescriptor?.kind
-                        === (tracked ? 'tracked-write' : 'plain-write')
-                        ? currentDescriptor
-                        : tracked ? {
-                            kind: 'tracked-write',
-                            tracking: {userId: this.userId, ts: new Date().toISOString()},
-                        } : {kind: 'plain-write'};
                     active.historyCausality = sender?.generation === history.socketGeneration
                         ? recordHistoryLocalEditorChange(
                             history,
                             document.version,
                             changes,
                             document.getText(),
-                            descriptor,
+                            this.historyWriteDescriptor(document, history),
                         ) : {...history, valid: false};
                     if (buffer && active.historyCausality.valid
                         && active.historyCausality.pending !== undefined) {
@@ -1870,6 +1999,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                     || sender?.generation !== next.socketGeneration) {
                     next = {...next, valid: false};
                 }
+                if (next.valid) { next.remoteVersion = pendingRemote.targetVersion; }
                 active.causality = next;
                 pendingRemote.consumed = next.valid;
                 this.remoteEditorTransactionMap().delete(buffer!.bufferId);
@@ -1885,7 +2015,7 @@ export class VirtualFileSystem extends vscode.Disposable {
             } else if (pendingCleanRefresh) {
                 const state = active.causality;
                 const transaction = pendingCleanRefresh.transaction;
-                const cleanRefreshStillBound = state.valid
+                const sameRefresh = state.valid
                     && pendingCleanRefresh.document === document
                     && pendingCleanRefresh.active === active
                     && transaction.socketGeneration === state.socketGeneration
@@ -1893,14 +2023,18 @@ export class VirtualFileSystem extends vscode.Disposable {
                     && transaction.baseRemoteVersion === state.remoteVersion
                     && transaction.beforeDocumentVersion === state.documentVersion
                     && transaction.beforeEditorContent === state.editorContent
-                    && !document.isDirty
                     && document.version >= state.documentVersion
-                    && pendingCleanRefresh.candidateContents.has(document.getText())
                     && state.inflightWire === undefined
                     && state.inflightToken === undefined
                     && state.inflightView === undefined
                     && state.pendingOperations.length === 0
                     && state.localOperations.length === 0;
+                if (sameRefresh && document.isDirty && buffer
+                    && this.rebaseTypingDuringRefresh(buffer, pendingCleanRefresh, event.contentChanges)) {
+                    return;
+                }
+                const cleanRefreshStillBound = sameRefresh && !document.isDirty
+                    && pendingCleanRefresh.candidateContents.has(document.getText());
                 const cleanRefreshComplete = cleanRefreshStillBound
                     && document.version > state.documentVersion
                     && document.getText() === pendingCleanRefresh.nextRemoteContent;
@@ -2228,6 +2362,43 @@ export class VirtualFileSystem extends vscode.Disposable {
             && this.documentMatchesAuthority(doc, state.remoteVersion, content);
     }
 
+    /** An Agent read is valid only for this exact editor and synchronized OT state.
+     * Never use an anonymous file read to authorize a write over an open draft. */
+    agentEditBasis(document: vscode.TextDocument): object | undefined {
+        const id = this.editorBufferIds.get(document);
+        const buffer = id ? this.editorBuffers.get(id) : undefined;
+        const active = id ? this.activeEditorBases.get(id) : undefined;
+        if (!id || !buffer || !active || !this.isReady || this.isInvisibleMode
+            || this.realtimeUnavailableMessage() || !this.bufferMatchesIncarnation(buffer)
+            || this.cachedDocumentIdForUri(document.uri) !== buffer.docId
+            || this.pendingDocumentUpdates.has(id)
+            || this.pendingConditionalDocumentUpdates.has(buffer.docId)
+            || this.remoteUpdateQueueMap().has(buffer.docId)
+            || this.documentJoinTasks.has(buffer.docId)
+            || this.cleanEditorRefreshMap().has(id) || this.historyCleanEditorRefreshMap().has(id)
+            || this.remoteEditorTransactionMap().has(id) || this.historyRemoteEditorTransactionMap().has(id)
+            || [...this.editorBuffers.values()].some(other => other.bufferId !== id
+                && other.docId === buffer.docId && this.bufferMatchesIncarnation(other))) {
+            return undefined;
+        }
+        const identity = this.documentProvenanceIdentity(buffer.docId, buffer);
+        const doc = this.currentDocument(buffer.docId);
+        const bridge = active.historyCausality ?? active.causality;
+        const history = active.historyCausality;
+        if (!identity || !this.sameDocumentProvenanceIdentity(identity, active.identity)
+            || doc.readonly || !(this.permissionsLevel === 'owner' || this.permissionsLevel === 'readAndWrite'
+                || (this.permissionsLevel === 'review' && history))
+            || !bridge.valid || bridge.inflightWire !== undefined || this.hasPendingLiveEditorSubmission(active)
+            || bridge.documentVersion !== document.version || bridge.editorContent !== document.getText()
+            || bridge.socketGeneration !== this.currentSenderWitness()?.generation
+            || !this.documentMatchesAuthority(doc, bridge.remoteVersion, bridge.editorContent)
+            || (history && (history.authority !== 'ready' || history.remoteEpoch !== doc.historyOtEpoch
+                || !doc.historyOtSnapshot || !historyOtJsonEqual(history.remoteSnapshot.raw, doc.historyOtSnapshot)))) {
+            return undefined;
+        }
+        return bridge;
+    }
+
     /** A clean open remains quarantined until an explicit confirmed reload. */
     observeTextDocument(document: vscode.TextDocument) {
         const buffer = this.observeEditorBuffer(document);
@@ -2237,7 +2408,10 @@ export class VirtualFileSystem extends vscode.Disposable {
             if (receipt
                 && receipt.document === document
                 && receipt.content === document.getText()
-                && receipt.identity.canonicalEditorUri === buffer.canonicalEditorUri) {
+                && receipt.identity.canonicalEditorUri === buffer.canonicalEditorUri
+                && this.documentMatchesAuthority(
+                    this.currentDocument(buffer.docId), receipt.version, receipt.content,
+                )) {
                 const existing = this.activeEditorBases.get(buffer.bufferId);
                 this.activeEditorBases.set(buffer.bufferId, {
                     identity: receipt.identity,
@@ -2246,7 +2420,8 @@ export class VirtualFileSystem extends vscode.Disposable {
                     content: receipt.content,
                     recordName: existing?.recordName,
                     persistence: existing?.persistence,
-                    saveLineage: existing?.causality.valid ? existing.saveLineage : undefined,
+                    saveLineage: existing && (existing.historyCausality ?? existing.causality).valid
+                        ? existing.saveLineage : undefined,
                     providerStat: this.snapshotDocumentProviderStat(
                         this.currentDocument(receipt.identity.docId),
                     ),
@@ -2262,6 +2437,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                     ),
                 });
                 this.cleanEditorRefreshMap().delete(buffer.bufferId);
+                this.historyCleanEditorRefreshMap().delete(buffer.bufferId);
                 this.editorSaveReceipts.delete(buffer.bufferId);
             }
             return;
@@ -2460,15 +2636,16 @@ export class VirtualFileSystem extends vscode.Disposable {
         const active = this.activeEditorBases.get(buffer.bufferId);
         const sender = this.currentSenderWitness();
         const identity = this.documentProvenanceIdentity(buffer.docId, buffer);
-        // Only reuse a proven live ShareJS buffer. Reading matching bytes is not
+        // Only reuse a proven live editor. Reading matching bytes is not
         // permission to bind a restored/third-party buffer or change OT modes.
+        const bridge = active?.historyCausality ?? active?.causality;
         if (!active || !sender || !identity
-            || identity.otType !== 'sharejs-text-ot'
+            || (identity.otType === 'history-ot') !== Boolean(active.historyCausality)
             || !this.sameDocumentProvenanceIdentity(active.identity, identity)
-            || !active.causality.valid
-            || active.causality.socketGeneration !== sender.generation
-            || active.causality.documentVersion !== document.version
-            || active.causality.editorContent !== content) {
+            || !bridge?.valid
+            || bridge.socketGeneration !== sender.generation
+            || bridge.documentVersion !== document.version
+            || bridge.editorContent !== content) {
             return undefined;
         }
         const resolution = this.resolveWritingBuffer(uri, buffer.docId, content, false);
@@ -2557,7 +2734,8 @@ export class VirtualFileSystem extends vscode.Disposable {
                     && this.sameDocumentProvenanceIdentity(active.identity, identity)
                     && sender?.publicId === saveEntry.publicId
                     && sender.generation === saveEntry.socketGeneration
-                    && active.causality.socketGeneration === saveEntry.socketGeneration) {
+                    && (active.historyCausality ?? active.causality).socketGeneration
+                        === saveEntry.socketGeneration) {
                     supersedable.set(saveEntry.bufferId, saveEntry);
                 }
             }
@@ -2570,6 +2748,8 @@ export class VirtualFileSystem extends vscode.Disposable {
                 } catch {
                     current = undefined;
                 }
+                const history = active?.historyCausality;
+                const bridge = history ?? active?.causality;
                 return intent.docId === docId
                     && intent.content === desiredContent
                     && buffer?.document === intent.document
@@ -2577,21 +2757,24 @@ export class VirtualFileSystem extends vscode.Disposable {
                     && buffer.document.version >= intent.documentVersion
                     && !this.pendingDocumentUpdates.has(intent.bufferId)
                     && active !== undefined
-                    && active.causality.valid
-                    && active.causality.inflightWire === undefined
-                    && active.causality.inflightView === undefined
-                    && active.causality.inflightToken === undefined
-                    && active.causality.pendingOperations.length === 0
-                    && active.causality.localOperations.length === 0
-                    && active.causality.documentVersion === buffer.document.version
-                    && active.causality.editorContent === buffer.document.getText()
+                    && bridge?.valid === true
+                    && bridge.inflightWire === undefined
+                    && bridge.inflightView === undefined
+                    && bridge.inflightToken === undefined
+                    && bridge.documentVersion === buffer.document.version
+                    && bridge.editorContent === buffer.document.getText()
                     && current !== undefined
-                    && this.documentMatchesAuthority(
-                        current,
-                        active.causality.remoteVersion,
-                        active.causality.remoteContent,
-                    )
-                    && buffer.document.getText() === active.causality.remoteContent;
+                    && this.documentMatchesAuthority(current, bridge.remoteVersion, bridge.editorContent)
+                    && (history
+                        ? history.authority === 'ready'
+                            && history.pending === undefined
+                            && history.socketGeneration === this.currentSenderWitness()?.generation
+                            && history.remoteEpoch === current.historyOtEpoch
+                            && current.historyOtSnapshot !== undefined
+                            && historyOtJsonEqual(history.remoteSnapshot.raw, current.historyOtSnapshot)
+                        : active.causality.pendingOperations.length === 0
+                            && active.causality.localOperations.length === 0
+                            && bridge.editorContent === active.causality.remoteContent);
             }) : [];
             if (superseded.length === 1) {
                 this.editorSaveIntents.delete(superseded[0].bufferId);
@@ -2907,7 +3090,8 @@ export class VirtualFileSystem extends vscode.Disposable {
             recordName: record?.recordName,
             persistence: record ? Promise.resolve(record) : undefined,
             providerStat: previousProviderStat ?? this.snapshotDocumentProviderStat(doc),
-            saveLineage: previousActive?.causality.valid ? previousActive.saveLineage : undefined,
+            saveLineage: previousActive && (previousActive.historyCausality ?? previousActive.causality).valid
+                ? previousActive.saveLineage : undefined,
             causality: this.createLocalEditorCausality(
                 witness.document,
                 doc._id,
@@ -3504,6 +3688,23 @@ export class VirtualFileSystem extends vscode.Disposable {
         const documentIds = new Set(this.documentMap(project).keys());
         this.activeEditorBases.forEach(active => {
             if (documentIds.has(active.identity.docId)) {
+                const buffer = this.editorBuffers.get(active.bufferId);
+                const bridge = active.historyCausality ?? active.causality;
+                if (buffer && this.bufferMatchesIncarnation(buffer)
+                    && bridge.valid && bridge.inflightWire === undefined
+                    && !this.hasPendingLiveEditorSubmission(active)
+                    && !this.pendingDocumentUpdates.has(active.bufferId)
+                    && !this.pendingConditionalDocumentUpdates.has(buffer.docId)
+                    && bridge.documentVersion === buffer.document.version
+                    && bridge.editorContent === active.content
+                    && buffer.document.getText() === active.content) {
+                    active.reconnect = {
+                        documentVersion: buffer.document.version, dirty: buffer.document.isDirty,
+                    };
+                }
+                active.saveLineage = undefined;
+                this.editorSaveReceipts.delete(active.bufferId);
+                this.editorSaveIntents.delete(active.bufferId);
                 active.causality = {...active.causality, valid: false};
                 const pending = this.historyPendingForDocument(active.identity.docId);
                 const preserveHistoryRecovery = pending?.bufferId === active.bufferId
@@ -3754,6 +3955,77 @@ export class VirtualFileSystem extends vscode.Disposable {
         this.root = undefined;
         this.joiningProject = undefined;
         this.forceFreshConnection();
+    }
+
+    // joinProject restores the tree but does not subscribe to any documents.
+    // Use the same join as a concurrent provider read, without blocking unrelated files.
+    private rejoinOpenEditors(generation: number): void {
+        for (const [id, active] of this.activeEditorBases) {
+            const buffer = this.editorBuffers.get(id);
+            if (!buffer || !active.reconnect || !this.bufferMatchesIncarnation(buffer)
+                || this.cachedDocumentIdForUri(buffer.document.uri) !== active.identity.docId) {
+                continue;
+            }
+            void this.ensureDocumentSession(buffer.docId).then(({doc}) => {
+                if (this.disposed || generation !== this.currentSenderWitness()?.generation
+                    || !this.bufferMatchesIncarnation(buffer)
+                    || this.activeEditorBases.get(id) !== active || !active.reconnect
+                    || this.currentDocument(buffer.docId) !== doc) { return; }
+                if (!this.resumeRejoinedEditor(buffer, active) && !buffer.document.isDirty) {
+                    this.notify([{type: vscode.FileChangeType.Changed, uri: buffer.document.uri}]);
+                }
+            }).catch(error => {
+                if (!this.disposed && generation === this.currentSenderWitness()?.generation) {
+                    console.warn('Unable to rejoin an open Overleaf document', error);
+                }
+            });
+        }
+    }
+
+    private resumeRejoinedEditor(buffer: EditorBufferState, active: EditorDocumentBase): boolean {
+        const {bufferId, document, resourceKey, docId} = buffer;
+        const previous = active.reconnect;
+        if (!previous || !this.root || this.activeEditorBases.get(bufferId) !== active
+            || !this.bufferMatchesIncarnation(buffer)
+            || this.cachedDocumentIdForUri(document.uri) !== docId
+            || this.exactOpenDocument(document.uri) !== document
+            || this.pendingDocumentUpdates.has(bufferId)
+            || this.pendingConditionalDocumentUpdates.has(docId)
+            || [...this.editorBuffers.values()].some(other => other.docId === docId
+                && other.bufferId !== bufferId && this.bufferMatchesIncarnation(other))) {
+            return false;
+        }
+        const doc = this.currentDocument(docId);
+        const identity = this.documentProvenanceIdentity(docId, buffer);
+        const text = document.getText();
+        const ticket = this.pendingReadTickets.get(resourceKey);
+        const sender = this.currentSenderWitness();
+        const unchanged = document.version === previous.documentVersion && active.content === text
+            && (!document.isDirty || previous.dirty);
+        const refreshed = !previous.dirty && !document.isDirty
+            && document.version > previous.documentVersion
+            && ticket?.docId === docId && ticket.content === text
+            && ticket.version === doc.version && ticket.publicId === sender?.publicId
+            && ticket.socketGeneration === sender?.generation;
+        if ((!unchanged && !refreshed) || !identity
+            || !this.sameDocumentProvenanceIdentity(identity, active.identity)
+            || !isNonnegativeSafeInteger(doc.version) || doc.version < active.version
+            || (doc.version === active.version && text !== active.content)
+            || doc.remoteCache !== text) { return false; }
+        const causality = this.createLocalEditorCausality(document, docId, doc.version, text);
+        const historyCausality = this.createHistoryEditorCausality(document, doc);
+        if (doc.otType === 'history-ot' ? !historyCausality?.valid : !causality.valid) {
+            return false;
+        }
+        this.activeEditorBases.set(bufferId, {
+            bufferId, identity, version: doc.version, content: text, causality, historyCausality,
+            providerStat: refreshed ? this.snapshotDocumentProviderStat(doc) : active.providerStat,
+        });
+        doc.localCache = text;
+        this.stageEditorBase(document.uri, doc, text);
+        this.pendingReadTickets.delete(resourceKey);
+        this.boundReadCandidates.delete(bufferId);
+        return true;
     }
 
     private restoreDocumentRuntime(previous: ProjectEntity | undefined, current: ProjectEntity) {
@@ -4209,8 +4481,12 @@ export class VirtualFileSystem extends vscode.Disposable {
         doc.version = state.version;
         doc.historyOtSnapshot = raw;
         doc.historyOtPresentation = presentation;
+        // Author/comment lookups rebuild the presentation even when no text
+        // changed. Advancing the file timestamp here causes spurious reloads.
+        if (doc.remoteCache !== content || !this.snapshotDocumentProviderStat(doc)) {
+            this.touchDocumentProviderStat(doc, content);
+        }
         doc.remoteCache = content;
-        this.touchDocumentProviderStat(doc, content);
         return content;
     }
 
@@ -4625,6 +4901,7 @@ export class VirtualFileSystem extends vscode.Disposable {
             document,
             active,
             transaction,
+            targetVersion: prepared.catchupVersion ?? transaction.baseRemoteVersion + 1,
             consumed: false,
         };
         this.remoteEditorTransactionMap().set(bufferId, pending);
@@ -4650,10 +4927,10 @@ export class VirtualFileSystem extends vscode.Disposable {
         const committed = applied
             && pending.consumed
             && active.causality.valid
-            && active.causality.remoteVersion === transaction.baseRemoteVersion + 1
+            && active.causality.remoteVersion === pending.targetVersion
             && active.causality.remoteContent === transaction.nextRemoteContent
-            && active.causality.editorContent === transaction.nextEditorContent
-            && document.getText() === transaction.nextEditorContent;
+            && active.causality.documentVersion === document.version
+            && active.causality.editorContent === document.getText();
         if (!committed) {
             active.causality.valid = false;
         }
@@ -5034,9 +5311,10 @@ export class VirtualFileSystem extends vscode.Disposable {
                 doc.localCache = content;
             }
             this.markSourceDirty();
-            this.notify([
-                {type: vscode.FileChangeType.Changed, uri: this.pathToUri(res.path)}
-            ]);
+            this.notify([{
+                type: vscode.FileChangeType.Changed,
+                uri: preparedLiveUpdate?.document.uri ?? this.pathToUri(res.path),
+            }]);
         }
     }
 
@@ -5062,29 +5340,44 @@ export class VirtualFileSystem extends vscode.Disposable {
         const buffer = this.editorBuffers.get(bufferId)!;
         const history = active.historyCausality!;
         const sender = this.currentSenderWitness();
+        const previous = this.historyCleanEditorRefreshMap().get(bufferId);
+        // A file change notification can be coalesced or still be on its way
+        // to the extension host. Keep the original clean editor as the anchor
+        // and check each intervening operation against the actual server head.
+        const continuing = previous && !forceWorkspaceEdit
+            && previous.nextRemoteVersion === remoteVersion
+            && this.matchesPendingCleanRefresh(buffer.document, doc, previous.nextRemoteContent, false);
         if (!sender
             || !doc.historyOtEpoch
             || doc.historyOtSnapshot === undefined
             || this.historyRemoteEditorTransactionMap().has(bufferId)
-            || this.historyCleanEditorRefreshMap().has(bufferId)
             || !history.valid
             || history.authority !== 'ready'
             || history.socketGeneration !== sender.generation
             || history.remoteEpoch !== doc.historyOtEpoch
-            || history.remoteVersion !== remoteVersion
-            || !historyOtJsonEqual(history.remoteSnapshot.raw, doc.historyOtSnapshot)
-            || history.documentVersion !== buffer.document.version
-            || history.editorContent !== buffer.document.getText()) {
+            || (previous ? !continuing : (
+                history.remoteVersion !== remoteVersion
+                || !historyOtJsonEqual(history.remoteSnapshot.raw, doc.historyOtSnapshot)
+                || history.documentVersion !== buffer.document.version
+                || history.editorContent !== buffer.document.getText()))) {
+            this.historyCleanEditorRefreshMap().delete(bufferId);
             this.invalidateEditorBase(active);
             return undefined;
         }
         try {
-            const transaction = prepareHistoryRemoteEditorTransaction(
-                history,
-                randomUUID(),
-                remoteVersion,
-                remoteOperations,
-            );
+            const transaction = previous
+                ? prepareHistoryRemoteEditorCatchupTransaction(
+                    history, randomUUID(), remoteVersion + 1,
+                    composeHistoryOtOperationsWithSnapshot(
+                        history.remoteSnapshot,
+                        previous.transaction.transformed.editorOperations,
+                        remoteOperations,
+                    ),
+                    applyHistoryOtOperations(previous.nextRemoteSnapshot, remoteOperations),
+                )
+                : prepareHistoryRemoteEditorTransaction(
+                    history, randomUUID(), remoteVersion, remoteOperations,
+                );
             const clean = !forceWorkspaceEdit
                 && !buffer.document.isDirty
                 && history.inflightWire === undefined
@@ -5105,13 +5398,18 @@ export class VirtualFileSystem extends vscode.Disposable {
                 nextRemoteVersion: remoteVersion + 1,
                 nextRemoteSnapshot,
                 nextRemoteContent: getVisibleHistoryOtText(transaction.transformed.serverSnapshot),
+                lastProviderRead: previous?.lastProviderRead,
                 candidateContents: new Set([
+                    ...(previous?.lastProviderRead !== undefined ? [previous.lastProviderRead] : []),
+                    buffer.document.getText(),
                     transaction.beforeEditorContent,
                     getVisibleHistoryOtText(transaction.transformed.serverSnapshot),
                 ]),
             } : undefined;
+            if (previous) { this.historyCleanEditorRefreshMap().delete(bufferId); }
             return {bufferId, document: buffer.document, active, transaction, delivery, cleanRefresh};
         } catch {
+            this.historyCleanEditorRefreshMap().delete(bufferId);
             this.invalidateEditorBase(active);
             return undefined;
         }
@@ -5127,13 +5425,12 @@ export class VirtualFileSystem extends vscode.Disposable {
             || !cleanRefresh
             || cleanRefresh.bufferId !== bufferId
             || cleanRefresh.docId !== active.identity.docId
-            || transaction.expectedChange === undefined
             || buffer?.document !== document
             || !this.bufferMatchesIncarnation(buffer)
             || this.activeEditorBases.get(bufferId) !== active
             || document.isDirty
-            || document.version !== transaction.beforeDocumentVersion
-            || document.getText() !== transaction.beforeEditorContent
+            || document.version < transaction.beforeDocumentVersion
+            || !cleanRefresh.candidateContents.has(document.getText())
             || sender?.generation !== transaction.socketGeneration
             || sender.publicId !== cleanRefresh.publicId
             || this.historyCleanEditorRefreshMap().has(bufferId)) {
@@ -5375,14 +5672,24 @@ export class VirtualFileSystem extends vscode.Disposable {
         let liveApplied = false;
         let stagedClean = false;
         if (prepared?.active.historyCausality?.valid) {
-            stagedClean = prepared.delivery === 'provider-refresh'
-                && prepared.transaction.expectedChange !== undefined
-                ? this.stageHistoryCleanRemoteEditorRefresh(prepared) : false;
-            liveApplied = !stagedClean
-                ? await this.applyPreparedHistoryRemoteEditorUpdate(prepared, persistBase) : false;
+            const {document, transaction} = prepared;
+            if (prepared.delivery === 'provider-refresh' && document.getText() !== content) {
+                stagedClean = this.stageHistoryCleanRemoteEditorRefresh(prepared);
+            } else if (prepared.delivery === 'provider-refresh'
+                && document.version > transaction.beforeDocumentVersion) {
+                // An intermediate provider callback has already installed the
+                // final visible text. No further change event is guaranteed.
+                if (this.stageHistoryCleanRemoteEditorRefresh(prepared)) {
+                    this.observeChangedTextDocument({document, contentChanges: [], reason: undefined});
+                    liveApplied = prepared.active.historyCausality.valid
+                        && prepared.active.version === transaction.nextRemoteVersion;
+                }
+            } else {
+                liveApplied = await this.applyPreparedHistoryRemoteEditorUpdate(prepared, persistBase);
+            }
         }
-        const uri = this.pathToUri(resolved.path);
-        if (stagedClean) {
+        const uri = prepared?.document.uri ?? this.pathToUri(resolved.path);
+        if (stagedClean || (liveApplied && !prepared?.document.isDirty)) {
             doc.localCache = content;
         } else if (liveApplied && prepared?.document.isDirty) {
             doc.localCache = undefined;
@@ -6021,7 +6328,10 @@ export class VirtualFileSystem extends vscode.Disposable {
                     level: this.permissionsLevel,
                     userId: this.userId,
                 });
-                if (permission.requiresRejoin && !permission.state.hasPendingOperation) {
+                // A successful permission update still reports requiresRejoin
+                // after a sender ACK. The very purpose of this join is to
+                // reconcile that commit on the original session object.
+                if (permission.kind === 'rejoin-required' && !permission.state.hasPendingOperation) {
                     session = undefined;
                 }
             }
@@ -6181,7 +6491,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                 new Error('Cached document session has an invalid revision or snapshot'),
             );
         }
-        return this.joinFreshDocumentSession(docId);
+        return this.documentJoinTasks.get(docId) ?? this.joinFreshDocumentSession(docId);
     }
 
     async writeFile(
@@ -6539,7 +6849,7 @@ export class VirtualFileSystem extends vscode.Disposable {
         return invalidReason ? {updates: [], invalidReason} : {updates: accepted};
     }
 
-    private installHistoryUpdateBarrier(docId: string): {
+    private installDocumentUpdateBarrier(docId: string): {
         beforeBarrier: Promise<void>,
         release: () => void,
     } {
@@ -6574,7 +6884,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                 );
             });
         }
-        return {...this.installHistoryUpdateBarrier(pending.docId), invalidReason: batch.invalidReason};
+        return {...this.installDocumentUpdateBarrier(pending.docId), invalidReason: batch.invalidReason};
     }
 
     private async reconcileConfirmedPending(

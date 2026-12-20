@@ -152,12 +152,14 @@ const moduleLoader = require('module') as ModuleLoader;
 const originalLoad = moduleLoader._load;
 const originalCacheKeys = new Set(Object.keys(require.cache));
 let remoteModule: RemoteModule;
+let agentModule: typeof import('../core/agentEditing');
 moduleLoader._load = function(request, parent, isMain): unknown {
     if (request === 'vscode') { return vscodeStub; }
     return originalLoad.call(this, request, parent, isMain);
 };
 try {
     remoteModule = require('../core/remoteFileSystemProvider') as RemoteModule;
+    agentModule = require('../core/agentEditing');
 } finally {
     moduleLoader._load = originalLoad;
     for (const cacheKey of Object.keys(require.cache)) {
@@ -268,6 +270,10 @@ class TestTextDocument {
 
     positionAt(offset: number): number {
         return offset;
+    }
+
+    offsetAt(position: number): number {
+        return position;
     }
 
     save(): Promise<boolean> {
@@ -1646,6 +1652,166 @@ describe('History OT VFS join gate', () => {
         assert.equal((harness.getRemoteSnapshot() as any).comments[0].resolved, true);
     });
 
+    it('preserves the acknowledged session across the production History join and a second edit', async () => {
+        const harness = makeHistoryWriteHarness();
+        const {vfs} = harness;
+        vfs.joinFreshDocumentSession = remoteModule.VirtualFileSystem.prototype['joinFreshDocumentSession'];
+        vfs.socket.waitUntilConnected = async () => 1;
+        vfs.socket.joinDoc = async () => historyJoin(harness.getRemoteSnapshot(), harness.historySubmissions.length + 5);
+        vfs.ensureChangesUsers = vfs.ensureCommentThreads = async () => undefined;
+        await confirmBase(harness, 'abc');
+        await write(harness, 'abcd');
+        assert.equal(harness.doc.historyOtSession, harness.historySession);
+        assert.equal(vfs.pendingDocumentUpdates.size, 0);
+        await write(harness, 'abcde');
+        assert.equal(harness.getRemoteText(), 'abcde');
+        assert.equal(harness.historySubmissions.length, 2);
+        assert.equal(vfs.pendingDocumentUpdates.size, 0);
+    });
+
+    it('changes only the shared selection through a tracked History submission', async () => {
+        const harness = makeHistoryWriteHarness({remoteText: 'abc abc', permission: 'review'});
+        await confirmBase(harness, 'abc abc');
+        const target = new agentModule.AgentEditor(harness.document as any,
+            {isEmpty: false, start: 4, end: 7} as any, harness.vfs);
+        const read = target.read();
+        assert.equal(read.text, 'abc');
+        assert.equal(read.file, 'main.tex');
+        await assert.rejects(target.replace(read.revision, 'abc abc', 'x'), /unique/);
+        await assert.rejects(target.replace(read.revision, 'abc', 'a\0c'), /NUL/);
+        const original = vscodeStub.workspace.applyEdit;
+        try {
+            vscodeStub.workspace.applyEdit = edit => applyFirstWorkspaceReplacement(harness, edit);
+            await target.replace(read.revision, 'abc', '新文本');
+            assert.equal(harness.getRemoteText(), 'abc 新文本');
+            assert.deepEqual(harness.historySubmissions[0].intent, {kind: 'tracked-write'});
+            assert.equal(target.read().text, '新文本');
+            await assert.rejects(target.replace(read.revision, 'abc', 'again'), /Stale/);
+            assert.equal(harness.historySubmissions.length, 1);
+        } finally {
+            vscodeStub.workspace.applyEdit = original;
+        }
+    });
+
+    it('blocks ambiguous Agent changes, stale revisions, and reads of a pending remote refresh', async () => {
+        const harness = makeHistoryWriteHarness({remoteText: 'abc abc'});
+        await confirmBase(harness, 'abc abc');
+        const target = new agentModule.AgentEditor(harness.document as any, {isEmpty: true} as any, harness.vfs);
+        const read = target.read();
+        assert.equal(read.scope, 'file');
+        await assert.rejects(target.replace(read.revision, 'abc', 'x'), /unique/);
+        await harness.applyCollaborator([{textOperation: ['R', 7]}]);
+        await assert.rejects(target.replace(read.revision, 'abc abc', 'x'), /Stale/);
+        assert.throws(() => target.read(), /synchronization/);
+        assert.equal(harness.historySubmissions.length, 0);
+        assert.equal(harness.getRemoteText(), 'Rabc abc');
+    });
+
+    it('edits a unique passage in a shared ShareJS file while honoring read-only permission', async () => {
+        const harness = makeHarness({remoteText: 'abc def'});
+        await confirmBase(harness, 'abc def');
+        const target = new agentModule.AgentEditor(harness.document as any, {isEmpty: true} as any, harness.vfs);
+        harness.vfs.permissionsLevel = 'readOnly';
+        assert.throws(() => target.read(), /synchronization/);
+        harness.vfs.permissionsLevel = 'owner';
+        const read = target.read();
+        const original = vscodeStub.workspace.applyEdit;
+        try {
+            vscodeStub.workspace.applyEdit = edit => applyFirstWorkspaceReplacement(harness, edit);
+            await target.replace(read.revision, 'def', 'xyz');
+            assert.equal(harness.getRemoteText(), 'abc xyz');
+            assert.equal(harness.submissions.length, 1);
+        } finally {
+            vscodeStub.workspace.applyEdit = original;
+        }
+    });
+
+    it('keeps the History file timestamp stable for presentation-only refreshes', async () => {
+        const harness = makeHistoryWriteHarness();
+        harness.vfs.refreshHistoryOtRuntime(harness.doc);
+        const mtime = harness.doc.providerMtime;
+        harness.vfs.refreshHistoryOtRuntime(harness.doc);
+        assert.equal(harness.doc.providerMtime, mtime);
+    });
+
+    it('does not ask to reload a confirmed History editor on repeated provider reads', async () => {
+        const harness = makeHistoryWriteHarness();
+        const id = await confirmBase(harness, 'abc');
+        // A real History join does not create a ShareJS causal ledger.
+        harness.vfs.activeEditorBases.get(id).causality.valid = false;
+        const original = vscodeStub.window.showWarningMessage;
+        let prompts = 0;
+        try {
+            vscodeStub.window.showWarningMessage = async () => { prompts++; };
+            await harness.vfs.openFile(harness.uri);
+            await harness.vfs.openFile(harness.uri);
+            assert.equal(prompts, 0);
+        } finally {
+            vscodeStub.window.showWarningMessage = original;
+        }
+    });
+
+    for (const intermediate of [false, true]) {
+        it(`coalesces burst History edits with intermediate callback=${intermediate}`, async () => {
+            const harness = makeHistoryWriteHarness();
+            const id = await confirmBase(harness, 'abc');
+            const refresh = (text: string) => {
+                harness.document.setProviderText(text);
+                harness.vfs.observeChangedTextDocument({
+                    document: harness.document, contentChanges: harness.document.takeContentChanges(),
+                });
+            };
+            await harness.applyCollaborator([{textOperation: [1, 'R', 2]}]);
+            await harness.vfs.openFile(harness.uri);
+            await harness.applyCollaborator([{textOperation: [2, 'S', 2]}]);
+            if (intermediate) { refresh('aRbc'); }
+            await harness.applyCollaborator([{textOperation: [3, 'T', 2]}]);
+            const active = harness.vfs.activeEditorBases.get(id);
+            assert.equal(active.historyCausality.valid, true);
+            assert.equal(active.version, 5);
+            await harness.vfs.openFile(harness.uri);
+            assert.equal(harness.vfs.pendingReadTickets.get(harness.uri.toString())
+                ?.requiresExplicitConfirmation, false);
+            refresh('aRSTbc');
+            assert.equal(active.historyCausality.valid, true);
+            assert.equal(active.historyCausality.remoteVersion, 8);
+            assert.equal(harness.document.isDirty, false);
+            await write(harness, 'aRSTbcL');
+            assert.equal(harness.getRemoteText(), 'aRSTbcL');
+            assert.equal(harness.historySubmissions.length, 1);
+            assert.equal(harness.historySubmissions[0].envelope.v, 8);
+        });
+    }
+
+    it('commits a History burst that returns to the original clean text without a callback', async () => {
+        const harness = makeHistoryWriteHarness();
+        const id = await confirmBase(harness, 'abc');
+        await harness.applyCollaborator([{textOperation: [1, 'R', 2]}]);
+        await harness.applyCollaborator([{textOperation: [1, -1, 2]}]);
+        const active = harness.vfs.activeEditorBases.get(id);
+        assert.equal(active.historyCausality.valid, true);
+        assert.equal(active.version, 7);
+        assert.equal(harness.vfs.historyCleanEditorRefreshMap().size, 0);
+        await write(harness, 'abcL');
+        assert.equal(harness.getRemoteText(), 'abcL');
+    });
+
+    it('accepts a History save superseded by further acknowledged typing without resending it', async () => {
+        const harness = makeHistoryWriteHarness();
+        const id = await confirmBase(harness, 'abc');
+        harness.vfs.activeEditorBases.get(id).causality.valid = false;
+        harness.document.setDirtyText('abcL');
+        observeDirtyChange(harness);
+        harness.setBeforeNextAck(() => {
+            harness.document.setDirtyText('abcLM');
+            observeDirtyChange(harness);
+        });
+        await harness.vfs.writeFile(harness.uri, Buffer.from('abcL'), false, true);
+        assert.equal(harness.getRemoteText(), 'abcLM');
+        assert.equal(harness.historySubmissions.length, 2);
+        assert.deepEqual(harness.recoveryReasons, []);
+    });
+
     it('promotes a clean History provider refresh only after its exact editor callback', async () => {
         const harness = makeHistoryWriteHarness();
         await confirmBase(harness, 'abc');
@@ -1755,7 +1921,40 @@ describe('History OT VFS join gate', () => {
         assert.equal(harness.vfs.historyCleanEditorRefreshMap().has(bufferId), false);
     });
 
-    it('rejects a History provider refresh if the editor became dirty', async () => {
+    it('rebases disjoint typing on a clean History editor before the provider callback', async () => {
+        const harness = makeHistoryWriteHarness();
+        const id = await confirmBase(harness, 'abc');
+        await harness.applyCollaborator([{textOperation: [1, 'R', 2]}]);
+        await harness.applyCollaborator([{textOperation: [2, 'S', 2]}]);
+        const original = vscodeStub.workspace.applyEdit;
+        try {
+            vscodeStub.workspace.applyEdit = edit => applyFirstWorkspaceReplacement(harness, edit);
+            harness.document.setDirtyText('abcL');
+            observeDirtyChange(harness);
+            await harness.vfs.remoteUpdateQueueMap().get('doc-1');
+            assert.equal(harness.document.getText(), 'aRSbcL');
+            assert.equal(harness.vfs.activeEditorBases.get(id).historyCausality.valid, true);
+            await harness.vfs.writeFile(harness.uri, Buffer.from('aRSbcL'), false, true);
+            assert.equal(harness.historySubmissions.length, 1);
+            assert.equal(harness.getRemoteText(), 'aRSbcL');
+        } finally {
+            vscodeStub.workspace.applyEdit = original;
+        }
+    });
+
+    it('keeps an overlapping local replacement out of the pending History refresh', async () => {
+        const harness = makeHistoryWriteHarness();
+        const id = await confirmBase(harness, 'abc');
+        await harness.applyCollaborator([{textOperation: [1, 'R', 2]}]);
+        harness.document.setDirtyText('aLc');
+        observeDirtyChange(harness);
+        assert.equal(harness.vfs.activeEditorBases.get(id).historyCausality.valid, false);
+        assert.equal(harness.document.getText(), 'aLc');
+        assert.equal(harness.getRemoteText(), 'aRbc');
+        assert.equal(harness.historySubmissions.length, 0);
+    });
+
+    it('rejects a History provider refresh if the editor became dirty with the remote text', async () => {
         const harness = makeHistoryWriteHarness();
         await confirmBase(harness, 'abc');
         await harness.applyCollaborator([{textOperation: [1, 'R', 2]}]);

@@ -50,6 +50,16 @@ In a connected remote project, text changes are shared while you type; you do no
 
 Use the chat view to discuss changes with collaborators. Saving and compiling are separate from live text synchronization.
 
+### Editing with the Grok Build Agent
+
+In a trusted Grok Build (formerly Cursor) window, open a remote Overleaf text document and wait for your edits to sync.
+
+1. Select a passage, or clear the selection to share the whole file. Right-click in the editor and choose **Share Selection or File with Grok Build Agent**.
+2. In Agent chat, ask for the change. For example, “Use `overleaf_read` and `overleaf_replace` to shorten the shared paragraph. Keep the equations unchanged.” These Model Context Protocol (MCP) tools work directly in the open editor. **Edits are sent to Overleaf immediately**, as when you type.
+3. Click the sharing indicator in the status bar to stop. Sharing also ends when the document closes. Sharing another passage or file replaces the previous target.
+
+The Agent must read the current text before replacing a unique passage. If the document changes in the meantime, have the Agent read it again. If a collaborator edits the selection itself, select the updated passage and share it again.
+
 ### Compilation and PDF navigation
 
 - Select a TeX tab and run **Compile Project** from its title bar or the Command Palette. It saves pending editor changes before compiling and can recompile even when nothing has changed.

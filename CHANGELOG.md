@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.3] - 2026-12-19
+
+### Fixed
+
+- Keep the document session after Overleaf acknowledges an edit so that subsequent edits can sync.
+- Apply consecutive collaborator edits even when the editor combines several file refreshes. Preserve disjoint typing during a pending refresh when both edits can be verified.
+- Resubscribe to previously synchronized open documents after reconnecting. Avoid reload prompts on repeated reads and save errors after further confirmed typing.
+
+### Added
+
+- Share a selection or an open Overleaf text file with the Grok Build Agent. Each replacement requires a fresh read of the shared text.
+
 ## [0.16.2] - 2026-09-06
 
 ### Added

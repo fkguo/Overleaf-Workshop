@@ -1983,38 +1983,47 @@ describe('stale-buffer rollback safety', () => {
         harness.dispose();
     });
 
-    it('fails closed when a user edits the old clean base before provider refresh adoption', async () => {
-        const base = 'alpha omega';
-        const remote = 'REMOTE alpha omega';
-        const local = 'alpha LOCAL omega';
-        const server = new DeterministicRealtimeServer();
-        addProject(server, base, PROJECT_A, 'Raced Clean Refresh', 4);
-        const harness = await createEventWiredProviderProject({
-            server,
-            storage: new HarnessStorage(),
-            windowId: 'raced-clean-refresh',
-            projectId: PROJECT_A,
+    for (const scenario of ['disjoint', 'burst', 'overlap', 'missing revision'] as const) {
+        it(`preserves both sides of a ${scenario} edit before provider refresh adoption`, async () => {
+            const base = 'alpha omega';
+            const local = scenario === 'overlap' ? 'LOCAL alpha omega' : 'alpha LOCAL omega';
+            const server = new DeterministicRealtimeServer();
+            addProject(server, base, PROJECT_A, 'Raced Clean Refresh', 4);
+            const harness = await createEventWiredProviderProject({
+                server, storage: new HarnessStorage(), windowId: 'raced-clean-refresh', projectId: PROJECT_A,
+            });
+            assert.equal(new TextDecoder().decode(await harness.provider.readFile(harness.uri)), base);
+            const editor = new SimulatedDirtyEditor(harness.uri, base);
+            editor.openClean(harness.events);
+            await settleAsyncWork();
+            server.collaboratorUpdate(PROJECT_A, [{p: 0, i: 'REMOTE '}]);
+            if (scenario === 'burst') { server.collaboratorUpdate(PROJECT_A, [{p: 0, i: 'R2 '}]); }
+            await settleAsyncWork();
+            if (scenario === 'missing revision') {
+                const ledger = [...harness.vfs.remoteDocumentCausality.values()][0];
+                assert.equal(ledger.updates.delete(4), true);
+            }
+            editor.editThroughEvents(local, harness.events);
+            const result = await editor.saveThroughProvider(harness.provider, harness.events);
+            if (scenario === 'disjoint' || scenario === 'burst') {
+                const expected = (scenario === 'burst' ? 'R2 ' : '') + 'REMOTE ' + local;
+                assert.equal(result.saved, true);
+                assert.equal(editor.document.getText(), expected);
+                assert.equal(server.text(PROJECT_A), expected);
+                assert.equal(server.capturedUpdates.length, 1);
+                assert.equal(server.capturedUpdates[0].update.v, scenario === 'burst' ? 6 : 5);
+                assert.equal(harness.events.warningMessages.length, 0);
+            } else {
+                assert.equal(result.saved, false);
+                assert.equal(editor.dirty, true);
+                assert.equal(editor.document.getText(), local);
+                assert.equal(server.capturedUpdates.length, 0);
+                assert.equal(server.text(PROJECT_A), 'REMOTE ' + base);
+                assert.equal(server.version(PROJECT_A), 5);
+            }
+            harness.dispose();
         });
-
-        assert.equal(new TextDecoder().decode(await harness.provider.readFile(harness.uri)), base);
-        const editor = new SimulatedDirtyEditor(harness.uri, base);
-        editor.openClean(harness.events);
-        await settleAsyncWork();
-        await settleAsyncWork();
-
-        server.collaboratorUpdate(PROJECT_A, [{p: 0, i: 'REMOTE '}]);
-        await settleAsyncWork();
-        editor.editThroughEvents(local, harness.events);
-        const result = await editor.saveThroughProvider(harness.provider, harness.events);
-
-        assert.equal(result.saved, false);
-        assert.equal(editor.dirty, true);
-        assert.equal(editor.document.getText(), local);
-        assert.equal(server.capturedUpdates.length, 0);
-        assert.equal(server.text(PROJECT_A), remote);
-        assert.equal(server.version(PROJECT_A), 5);
-        harness.dispose();
-    });
+    }
 
     it('advances an empty causal revision without dirtying the editor or losing the next edit', async () => {
         const base = 'alpha omega';
@@ -2326,6 +2335,64 @@ describe('stale-buffer rollback safety', () => {
         assert.equal(editor.dirty, false);
         assert.equal(server.capturedUpdates.length, 1);
         assert.equal(server.text(PROJECT_A), desired);
+        harness.dispose();
+    });
+
+    for (const offlineEdit of [false, true]) {
+        it(`resubscribes a confirmed open document after disconnect, offline edit=${offlineEdit}`, async () => {
+            const server = new DeterministicRealtimeServer();
+            addProject(server, 'abc', PROJECT_A, 'Reconnect', 4);
+            const harness = await createEventWiredProviderProject({
+                server, storage: new HarnessStorage(), windowId: 'rejoin-open', projectId: PROJECT_A,
+            });
+            await harness.provider.readFile(harness.uri);
+            const editor = new SimulatedDirtyEditor(harness.uri, 'abc');
+            editor.openClean(harness.events);
+            harness.socket.disconnect();
+            if (offlineEdit) { server.collaboratorUpdate(PROJECT_A, [{p: 0, i: 'R'}]); }
+            await harness.vfs.init();
+            await settleAsyncWork();
+            await settleAsyncWork();
+            assert.equal(server.joinDocCallCount, 2, 'rejoin must not wait for a manual reload');
+            if (offlineEdit) {
+                const remote = new TextDecoder().decode(await harness.provider.readFile(harness.uri));
+                assert.equal(remote, 'Rabc');
+                editor.refreshThroughEvents(remote, harness.events);
+            }
+            server.collaboratorUpdate(PROJECT_A, [{p: 0, i: 'S'}]);
+            await settleAsyncWork();
+            const latest = new TextDecoder().decode(await harness.provider.readFile(harness.uri));
+            assert.equal(latest, offlineEdit ? 'SRabc' : 'Sabc');
+            editor.refreshThroughEvents(latest, harness.events);
+            editor.editThroughEvents(latest + 'L', harness.events);
+            const result = await editor.saveThroughProvider(harness.provider, harness.events);
+            assert.equal(result.saved, true);
+            assert.equal(server.text(PROJECT_A), latest + 'L');
+            assert.equal(harness.events.warningMessages.length, 0);
+            assert.equal(server.capturedUpdates.length, 1);
+            harness.dispose();
+        });
+    }
+
+    it('never adopts local input made while disconnected as a rejoined remote base', async () => {
+        const server = new DeterministicRealtimeServer();
+        addProject(server, 'abc', PROJECT_A, 'Reconnect draft', 4);
+        const harness = await createEventWiredProviderProject({
+            server, storage: new HarnessStorage(), windowId: 'rejoin-draft', projectId: PROJECT_A,
+        });
+        await harness.provider.readFile(harness.uri);
+        const editor = new SimulatedDirtyEditor(harness.uri, 'abc');
+        editor.openClean(harness.events);
+        harness.socket.disconnect();
+        editor.editThroughEvents('abcL', harness.events);
+        server.collaboratorUpdate(PROJECT_A, [{p: 0, i: 'R'}]);
+        await harness.vfs.init();
+        await settleAsyncWork();
+        const result = await editor.saveThroughProvider(harness.provider, harness.events);
+        assert.equal(result.saved, false);
+        assert.equal(editor.text, 'abcL');
+        assert.equal(server.text(PROJECT_A), 'Rabc');
+        assert.equal(server.capturedUpdates.length, 0);
         harness.dispose();
     });
 
