@@ -368,9 +368,9 @@ describe('stale-buffer rollback safety', () => {
         const fileEntity = {_id: 'empty-file', name: 'empty.dat', _type: 'file'};
         harness.vfs._resolveUri = async () => ({fileType: 'file', fileEntity});
         harness.vfs.api.getFile = async () => ({type: 'success', content: undefined});
-        const {EventBus} = require('../utils/eventBus') as typeof import('../utils/eventBus');
+        const {EventBus: eventBus} = require('../utils/eventBus') as typeof import('../utils/eventBus');
         const opened: unknown[] = [];
-        const listener = EventBus.on('fileWillOpenEvent', event => opened.push(event.uri));
+        const listener = eventBus.on('fileWillOpenEvent', event => opened.push(event.uri));
 
         try {
             const content = await harness.vfs.openFile(harness.uri);

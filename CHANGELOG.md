@@ -11,10 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keep the document session after Overleaf acknowledges an edit so that subsequent edits can sync.
 - Apply consecutive collaborator edits even when the editor combines several file refreshes. Preserve disjoint typing during a pending refresh when both edits can be verified.
 - Resubscribe to previously synchronized open documents after reconnecting. Avoid reload prompts on repeated reads and save errors after further confirmed typing.
+- Send the original file bytes in multipart uploads of individual files and project archives.
+- Skip spell-check setup when Code Spell Checker is absent and respect existing scheme preferences.
 
 ### Added
 
 - Share a selection or an open Overleaf text file with the Grok Build Agent. Each replacement requires a fresh read of the shared text.
+
+### Changed
+
+- Use Undici 8.14.1 when the editor runs Node.js 22.19 or later. Older supported editors use Undici 6.29.2.
 
 ## [0.16.2] - 2026-09-06
 

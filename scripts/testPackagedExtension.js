@@ -198,6 +198,12 @@ exports.run = async function () {
         clearTimeout(timer);
     }
     assert.equal(extension.isActive, true);
+    const [major, minor] = process.versions.node.split('.').map(Number);
+    const client = major > 22 || (major === 22 && minor >= 19) ? 'undici' : 'undici6';
+    assert.ok(packagedRequire.cache[packagedRequire.resolve(client)]?.loaded,
+        `Missing HTTP client for Node.js ${process.versions.node}`);
+    console.log('PACKAGED_HTTP_CLIENT_OK', vscode.env.appName, process.versions.node,
+        packagedRequire(client + '/package.json').version);
     const commands = await vscode.commands.getCommands(true);
     assert.ok(commands.includes('overleaf-workshop.projectManager.addServer'));
     assert.ok(commands.includes('remoteFileSystem.prefetch'));
@@ -208,6 +214,15 @@ exports.run = async function () {
     console.log('PACKAGED_AGENT_STDIO_OK', vscode.env.appName, typeof vscode.cursor?.mcp?.registerServer);
     await checkCollaboration(vscode, packagedRequire, false);
     await checkCollaboration(vscode, packagedRequire, true);
+    const spell = vscode.workspace.getConfiguration('cSpell');
+    if (vscode.extensions.getExtension('streetsidesoftware.code-spell-checker')) {
+        const schemes = spell.get('enabledSchemes');
+        assert.equal(schemes['overleaf-workshop'], true);
+        assert.equal(schemes.file, true);
+        console.log('PACKAGED_CSPELL_OK', vscode.env.appName);
+    } else {
+        assert.equal(spell.inspect('enabledSchemes')?.globalValue, undefined);
+    }
     for (const command of ['compile', 'viewPdf', 'refreshPdf', 'syncCode', 'syncPdf', 'syncCodeFromPdf']) {
         assert.ok(commands.includes(`overleaf-workshop.compileManager.${command}`), `${command} was not registered`);
     }

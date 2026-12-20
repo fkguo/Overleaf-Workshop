@@ -38,8 +38,8 @@ To make a contribution to this project, please follow the steps below:
 ## Development Guidance
 
 ### Prerequisites
-- [Node.js LTS](https://nodejs.org/en/) (>= 20.10.0)
-- Visual Studio Code (>= 1.80.0)
+- [Node.js](https://nodejs.org/en/) 22.19.0 or later. The build workflows use Node.js 24.
+- Visual Studio Code (>= 1.86.0)
   > Recommended extensions: [ESLint](https://marketplace.visualstudio.com/items?itemName=dbaeumer.vscode-eslint), [JavaScript and TypeScript Nightly](https://marketplace.visualstudio.com/items?itemName=ms-vscode.vscode-typescript-next), [Vue Language Features (Volar)](https://marketplace.visualstudio.com/items?itemName=Vue.volar), [TypeScript Vue Plugin (Volar)](https://marketplace.visualstudio.com/items?itemName=Vue.vscode-typescript-vue-plugin)
 - Operating System with common Unix commands.
   > If you are using Windows, please refer to [Windows Subsystem for Linux](https://docs.microsoft.com/en-us/windows/wsl/install-win10), [Cygwin](https://www.cygwin.com/) or [Git Bash](https://gitforwindows.org/).
@@ -49,21 +49,18 @@ To make a contribution to this project, please follow the steps below:
 
 ```bash
 # Clone the Repository and Change Directory
-git clone https://github.com/overleaf-workshop/Overleaf-Workshop.git
+git clone https://github.com/fkguo/Overleaf-Workshop.git
 cd Overleaf-Workshop
 
-# Install `vsce` globally
-npm install -g vsce # may require `sudo` on Linux
-
 # Install dependencies
-npm install
-cd views/chat-view && npm install && cd ../..
+npm ci
+npm ci --prefix views/chat-view
 
-# Build the Extension
-npm run compile
+# Build, lint and test the extension
+npm test
 
 # [Optional] Package the Extension
-vsce package
+npm run package:vsix
 ```
 
 ### Testing

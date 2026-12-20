@@ -30,12 +30,17 @@ export class LangIntellisenseProvider implements vscode.Disposable {
             new MisspellingCheckProvider(vfsm),
         ];
         this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, -2);
-        // Enable CSpell
-        const config = vscode.workspace.getConfiguration("cSpell");
-        const enabledSchemes = config.get<Record<string, boolean>>("enabledSchemes") || {}; 
-        enabledSchemes[ROOT_NAME] = true; 
-        config.update("enabledSchemes", enabledSchemes, vscode.ConfigurationTarget.Global);
-        
+        // CSpell is optional. Preserve explicit choices and avoid copying
+        // workspace settings or CSpell's defaults into the user's profile.
+        const config = vscode.workspace.getConfiguration('cSpell');
+        const schemes = config.inspect<Record<string, boolean>>('enabledSchemes');
+        const enabled = config.get<Record<string, boolean>>('enabledSchemes');
+        if (schemes?.defaultValue && enabled?.[ROOT_NAME] === undefined && enabled?.['*'] === undefined) {
+            config.update('enabledSchemes', {...schemes.globalValue, [ROOT_NAME]: true},
+                vscode.ConfigurationTarget.Global).then(undefined, error => {
+                console.warn('Could not enable spell checking for Overleaf documents', error);
+            });
+        }
         this.activate();
     }
 

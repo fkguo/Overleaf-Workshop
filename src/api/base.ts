@@ -1,11 +1,17 @@
 /* eslint-disable @typescript-eslint/naming-convention */
-import * as stream from 'stream';
-import * as FormData from 'form-data';
+import { Blob } from 'node:buffer';
 import { randomUUID } from 'crypto';
-import { fetch } from 'undici';
 import { FileEntity, FileType, FolderEntity } from '../core/remoteFileSystemProvider';
 import { downloadWithRanges } from './httpDownload';
 import { HttpMethod, shouldRetryHttpRequest } from './httpRequestPolicy';
+
+// Older extension hosts must never evaluate Undici 8. The editor supplies
+// its own Node runtime, independent of the user's shell and the build tools.
+const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+const { fetch, FormData }: typeof import('undici') =
+    nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 19)
+        ? require('undici')
+        : require('undici6');
 
 /** Extract set-cookie headers from an undici/Response object. */
 function getSetCookie(res: any): string[] {
@@ -451,7 +457,7 @@ export class BaseAPI {
     protected async request(
         type:HttpMethod,
         route:string,
-        body?:FormData|object,
+        body?:object,
         callback?: (res?:string)=>object|undefined,
         extraHeaders?:object,
         options?:RequestOptions,
@@ -680,13 +686,12 @@ export class BaseAPI {
     }
 
     async uploadFile(identity:Identity, projectId:string, parentFolderId:string, filename:string, fileContent:Uint8Array) {
-        const fileStream = stream.Readable.from(fileContent);
         const formData = new FormData();
-        const mimeType = require('mime-types').lookup(filename);
+        const mimeType = require('mime-types').lookup(filename) || 'application/octet-stream';
         formData.append('targetFolderId', parentFolderId);
         formData.append('name', filename);
-        formData.append('type', mimeType? mimeType : 'text/plain');
-        formData.append('qqfile', fileStream, {filename});
+        formData.append('type', mimeType);
+        formData.append('qqfile', new Blob([fileContent], {type: mimeType}), filename);
 
         this.setIdentity(identity);
         return this.request('POST', `project/${projectId}/upload?folder_id=${parentFolderId}`, formData, (res) => {
@@ -697,13 +702,15 @@ export class BaseAPI {
     }
 
     async uploadProject(identity:Identity, filename:string, fileContent:Uint8Array) {
-        const uuid = randomUUID();
-        const fileStream = stream.Readable.from(fileContent);
         const formData = new FormData();
-        formData.append('qqfile', fileStream, {filename});
+        formData.append('qqfile', new Blob([fileContent], {type: 'application/zip'}), filename);
+        const query = new URLSearchParams({
+            _csrf: identity.csrfToken, qquuid: randomUUID(), qqfilename: filename,
+            qqtotalfilesize: String(fileContent.length),
+        });
 
         this.setIdentity(identity);
-        return this.request('POST', `project/new/upload?_csrf=${identity.csrfToken}&qquuid=${uuid}&qqfilename=${filename}&qqtotalfilesize=${fileContent.length}`, formData, (res) => {
+        return this.request('POST', `project/new/upload?${query}`, formData, (res) => {
             const message = (JSON.parse(res!) as NewProjectResponseSchema).project_id;
             return {message};
         });
