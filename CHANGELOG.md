@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Require VS Code 1.105 or later and Node.js 22.19 or later in the extension host. All supported hosts now use Undici 8.
 - Update minimatch for local replica ignore rules and the WebSocket transport used by the Overleaf Socket.IO client.
+- Build with Node.js 24 LTS, update the lint and chat build tools, and verify the PDF.js and LaTeX archives with SHA-256 before extracting them.
 
 ### Fixed
 

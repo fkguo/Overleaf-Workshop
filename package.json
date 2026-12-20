@@ -824,8 +824,8 @@
     ]
   },
   "scripts": {
-    "download-pdfjs": "download -o views/pdf-viewer/vendor -e https://github.com/mozilla/pdf.js/releases/download/v3.10.111/pdfjs-3.10.111-dist.zip && cd views/pdf-viewer/vendor && patch -p1 < pdfjs-3.10.111-dist.patch",
-    "download-latex-basics": "download -o data/vendor -s 1 -e https://github.com/jlelong/vscode-latex-basics/archive/refs/tags/v1.5.4.zip",
+    "download-pdfjs": "node scripts/downloadAssets.js pdfjs",
+    "download-latex-basics": "node scripts/downloadAssets.js latex",
     "postinstall": "patch-package && npm run download-pdfjs && npm run download-latex-basics",
     "verify-runtime-assets": "node scripts/verifyRuntimeAssets.js",
     "package:vsix": "npx @vscode/vsce package",
@@ -835,7 +835,7 @@
     "compile": "tsc -p ./ && cd views/chat-view && npm run build",
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile && npm run lint",
-    "lint": "eslint src --ext ts",
+    "lint": "eslint src",
     "test": "mocha --ui bdd \"out/test/**/*.test.js\"",
     "prepare": "husky install"
   },
@@ -852,8 +852,9 @@
     "undici": "8.14.1"
   },
   "devDependencies": {
-    "@commitlint/cli": "^18.4.3",
-    "@commitlint/config-conventional": "^18.4.3",
+    "@commitlint/cli": "^21.3.0",
+    "@commitlint/config-conventional": "^21.3.0",
+    "@stylistic/eslint-plugin": "^5.10.0",
     "@types/diff-match-patch": "^1.0.34",
     "@types/fuzzysearch": "^1.0.2",
     "@types/mocha": "^10.0.1",
@@ -862,12 +863,11 @@
     "@types/uuid": "^9.0.6",
     "@types/vscode": "^1.80.0",
     "@types/ws": "^8.18.2",
-    "@typescript-eslint/eslint-plugin": "^5.59.8",
-    "@typescript-eslint/parser": "^5.59.8",
+    "@typescript-eslint/eslint-plugin": "^8.76.0",
+    "@typescript-eslint/parser": "^8.76.0",
     "@vscode/l10n-dev": "^0.0.31",
     "@vscode/test-electron": "^2.5.2",
-    "download-cli": "^1.1.1",
-    "eslint": "^8.41.0",
+    "eslint": "^10.17.0",
     "husky": "^8.0.3",
     "mocha": "^12.0.1",
     "patch-package": "^8.0.1",

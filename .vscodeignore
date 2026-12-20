@@ -7,7 +7,8 @@ docs/**
 .gitignore
 .yarnrc
 **/tsconfig.json
-**/.eslintrc.json
+eslint.config.mjs
+.nvmrc
 **/*.map
 **/*.ts
 

@@ -38,10 +38,10 @@ To make a contribution to this project, please follow the steps below:
 ## Development Guidance
 
 ### Prerequisites
-- [Node.js](https://nodejs.org/en/) 22.19.0 or later. The build workflows use Node.js 24.
+- [Node.js](https://nodejs.org/en/) 24 LTS for development and packaging. Run `nvm use` in the repository root if you use nvm.
 - Visual Studio Code (>= 1.105.0)
   > Recommended extensions: [ESLint](https://marketplace.visualstudio.com/items?itemName=dbaeumer.vscode-eslint), [JavaScript and TypeScript Nightly](https://marketplace.visualstudio.com/items?itemName=ms-vscode.vscode-typescript-next), [Vue Language Features (Volar)](https://marketplace.visualstudio.com/items?itemName=Vue.volar), [TypeScript Vue Plugin (Volar)](https://marketplace.visualstudio.com/items?itemName=Vue.vscode-typescript-vue-plugin)
-- Operating System with common Unix commands.
+- A Unix environment with `curl`, `unzip`, and `patch` for the PDF.js and LaTeX downloads.
   > If you are using Windows, please refer to [Windows Subsystem for Linux](https://docs.microsoft.com/en-us/windows/wsl/install-win10), [Cygwin](https://www.cygwin.com/) or [Git Bash](https://gitforwindows.org/).
   > You can also use [gow](https://github.com/bmatzelle/gow) installed with [scoop](https://scoop.sh/).
 
