@@ -378,7 +378,8 @@ export class SocketIOAPI {
         if (typeof manager.reconnection === 'function') {
             manager.reconnection(false);
         }
-        for (const timerName of ['reconnectionTimer', 'reconnectTimer']) {
+        // The 0.9 connect timeout can also start polling with a retired SID.
+        for (const timerName of ['reconnectionTimer', 'reconnectTimer', 'connectTimeoutTimer']) {
             if (manager[timerName]) {
                 clearTimeout(manager[timerName]);
                 delete manager[timerName];
@@ -918,7 +919,8 @@ export class SocketIOAPI {
             });
             const activeScheme = this._socketInitScheme ?? this.scheme;
             const invalidHandshake = /client not handshaken/i.test(message);
-            const websocketProxyFailure = /unexpected server response \(5\d\d\)/i.test(message);
+            // ws 8 reports "Unexpected server response: 502", older clients used "(502)".
+            const websocketProxyFailure = /unexpected server response(?:\s+\(5\d\d\)|:\s*5\d\d\b)/i.test(message);
             const manager = socketAtInit?.socket ?? socketAtInit?.io;
             // An HTTP handshake error in socket.io 0.9 clears `connecting`
             // before emitting a plain response body such as "Bad Gateway".

@@ -96,7 +96,7 @@ After a reload, the editor may still show an unsaved indicator. If recovery cann
 
 ## Compatibility
 
-- Requires VS Code 1.86 or later, or a compatible VS Code-based editor supporting that extension API.
+- Use VS Code 1.105 or later. In other editors, including Grok Build, the extension host must support the VS Code 1.105 API and run Node.js 22.19 or later. The editor supplies this runtime. Updating Node.js in your terminal does not update the extension host.
 - Self-hosted Overleaf/ShareLaTeX support varies by server version. See the [self-hosted compatibility reference](./docs/compatibility.md) for the upstream version list; history and collaboration features also depend on server support and project permissions.
 - **Accepting or rejecting tracked changes is not available in the extension**; use the Overleaf web editor for those actions.
 - Most everyday Chinese characters are supported. Inserting characters outside Unicode's Basic Multilingual Plane, such as many emoji and some rare characters, or a NUL character is not supported. If a write is blocked, keep a recovery copy.

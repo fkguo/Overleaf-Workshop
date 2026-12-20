@@ -1,0 +1,18 @@
+diff --git a/node_modules/xmlhttprequest/lib/XMLHttpRequest.js b/node_modules/xmlhttprequest/lib/XMLHttpRequest.js
+index 4893913..7299e75 100644
+--- a/node_modules/xmlhttprequest/lib/XMLHttpRequest.js
++++ b/node_modules/xmlhttprequest/lib/XMLHttpRequest.js
+@@ -402,7 +402,12 @@
+         response = resp;
+         // Check for redirect
+         // @TODO Prevent looped redirects
+-        if (response.statusCode === 301 || response.statusCode === 302 || response.statusCode === 303 || response.statusCode === 307) {
++        // Socket.IO sends session cookies on its handshake and polling requests.
++        // Never replay them on another origin, including a downgrade to HTTP.
++        var target = response.headers.location;
++        var redirectAllowed = !self.getRequestHeader("Cookie") ||
++          (target && URL.canParse(target) && new URL(target).origin === new URL(settings.url).origin);
++        if (redirectAllowed && [301, 302, 303, 307].includes(response.statusCode)) {
+           // Change URL to the redirect location
+           settings.url = response.headers.location;
+           var url = Url.parse(settings.url);

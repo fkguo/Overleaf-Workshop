@@ -2,7 +2,7 @@
   "name": "overleaf-workshop",
   "displayName": "%extension.displayName%",
   "description": "%extension.description%",
-  "version": "0.16.3",
+  "version": "0.16.4",
   "icon": "resources/icons/app_icon.png",
   "author": {
     "name": "iamhyc",
@@ -53,7 +53,7 @@
     "url": "https://github.com/fkguo/Overleaf-Workshop/issues"
   },
   "engines": {
-    "vscode": "^1.86.0"
+    "vscode": "^1.105.0"
   },
   "categories": [
     "Other"
@@ -846,11 +846,10 @@
     "diff-match-patch": "^1.0.5",
     "fuzzysearch": "^1.0.3",
     "mime-types": "^2.1.35",
-    "minimatch": "^9.0.9",
+    "minimatch": "^11.0.19",
     "prettier": "^3.1.1",
     "socket.io-client": "github:overleaf/socket.io-client#0.9.17-overleaf-5",
-    "undici": "8.14.1",
-    "undici6": "npm:undici@6.29.2"
+    "undici": "8.14.1"
   },
   "devDependencies": {
     "@commitlint/cli": "^18.4.3",
@@ -862,6 +861,7 @@
     "@types/socket.io-client": "^1.4.36",
     "@types/uuid": "^9.0.6",
     "@types/vscode": "^1.80.0",
+    "@types/ws": "^8.18.2",
     "@typescript-eslint/eslint-plugin": "^5.59.8",
     "@typescript-eslint/parser": "^5.59.8",
     "@vscode/l10n-dev": "^0.0.31",
@@ -876,5 +876,17 @@
   "extensionKind": [
     "workspace",
     "ui"
-  ]
+  ],
+  "overrides": {
+    "socket.io-client": {
+      "ws": "8.23.4"
+    },
+    "mocha": {
+      "minimatch": "$minimatch",
+      "glob": "14.0.9"
+    },
+    "@vscode/l10n-dev": {
+      "glob": "14.0.9"
+    }
+  }
 }

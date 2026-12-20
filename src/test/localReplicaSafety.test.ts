@@ -568,6 +568,22 @@ describe('LocalReplicaSCMProvider fail-closed integration', () => {
         }
     }
 
+    it('keeps hidden and generated files out of local replicas while retaining sources', () => {
+        const {Provider} = loadProvider();
+        const provider = new Provider({} as any, {} as any) as any;
+        for (const path of ['/.overleaf/settings.json', 'dir/.git/config', 'draft/.notes', 'a.aux',
+            '/tex/b.synctex(busy)', 'main.pdf', '/tex/output.pdf']) {
+            assert.equal(provider.matchIgnorePatterns(path), true, path);
+        }
+        for (const path of ['main.tex', '/tex/中文.tex', '/fig/main.pdf.png', 'fig/plot.pdf', 'refs.bib']) {
+            assert.equal(provider.matchIgnorePatterns(path), false, path);
+        }
+        provider.getSetting = () => ['**/*.{aux,log}', '**/cache/**'];
+        assert.equal(provider.matchIgnorePatterns('/part/a.log'), true);
+        assert.equal(provider.matchIgnorePatterns('/cache/item.tex'), true);
+        assert.equal(provider.matchIgnorePatterns('/main.pdf'), false);
+    });
+
     it('never treats an explicit editor save as a cached pull echo', () => {
         const {Provider} = loadProvider();
         const provider: any = Object.create(Provider.prototype);

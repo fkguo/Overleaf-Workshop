@@ -199,11 +199,15 @@ exports.run = async function () {
     }
     assert.equal(extension.isActive, true);
     const [major, minor] = process.versions.node.split('.').map(Number);
-    const client = major > 22 || (major === 22 && minor >= 19) ? 'undici' : 'undici6';
-    assert.ok(packagedRequire.cache[packagedRequire.resolve(client)]?.loaded,
+    assert.ok(major > 22 || (major === 22 && minor >= 19), 'Node.js 22.19 or later is required');
+    assert.ok(packagedRequire.cache[packagedRequire.resolve('undici')]?.loaded,
         `Missing HTTP client for Node.js ${process.versions.node}`);
     console.log('PACKAGED_HTTP_CLIENT_OK', vscode.env.appName, process.versions.node,
-        packagedRequire(client + '/package.json').version);
+        packagedRequire('undici/package.json').version);
+    const socketRequire = createRequire(packagedRequire.resolve('socket.io-client'));
+    const ws = socketRequire.resolve('ws');
+    assert.ok(fs.realpathSync(ws).startsWith(expectedRoot + path.sep), 'WebSocket transport missing from VSIX');
+    assert.equal(socketRequire('ws/package.json').version, extension.packageJSON.overrides['socket.io-client'].ws);
     const commands = await vscode.commands.getCommands(true);
     assert.ok(commands.includes('overleaf-workshop.projectManager.addServer'));
     assert.ok(commands.includes('remoteFileSystem.prefetch'));

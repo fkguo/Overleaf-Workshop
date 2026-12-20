@@ -1,17 +1,10 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 import { Blob } from 'node:buffer';
 import { randomUUID } from 'crypto';
+import { fetch, FormData } from 'undici';
 import { FileEntity, FileType, FolderEntity } from '../core/remoteFileSystemProvider';
 import { downloadWithRanges } from './httpDownload';
 import { HttpMethod, shouldRetryHttpRequest } from './httpRequestPolicy';
-
-// Older extension hosts must never evaluate Undici 8. The editor supplies
-// its own Node runtime, independent of the user's shell and the build tools.
-const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
-const { fetch, FormData }: typeof import('undici') =
-    nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 19)
-        ? require('undici')
-        : require('undici6');
 
 /** Extract set-cookie headers from an undici/Response object. */
 function getSetCookie(res: any): string[] {

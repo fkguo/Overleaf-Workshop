@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.4] - 2026-12-20
+
+### Changed
+
+- Require VS Code 1.105 or later and Node.js 22.19 or later in the extension host. All supported hosts now use Undici 8.
+- Update minimatch for local replica ignore rules and the WebSocket transport used by the Overleaf Socket.IO client.
+
+### Fixed
+
+- Retry with a fresh polling session after a WebSocket gateway error, then try WebSocket again on the next connection.
+- Preserve the server's routing cookies during WebSocket and polling connections. Keep session cookies on the original server if a request is redirected.
+
 ## [0.16.3] - 2026-12-19
 
 ### Fixed

@@ -1,4 +1,6 @@
 import { strict as assert } from 'assert';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { BaseAPI } from '../api/base';
 
 type Connect = (url: string, options: any) => any;
@@ -49,6 +51,37 @@ describe('BaseAPI realtime transport configuration', () => {
         const api = new BaseAPI('https://latex.example.test/');
         assert.doesNotThrow(() => api._initSocketV0(identity));
         assert.equal(capturedOptions.query, '');
+    });
+
+    it('does not forward the session to another origin on an HTTP redirect', async () => {
+        const requests: string[] = [];
+        const target = createServer((_req, res) => {
+            requests.push('redirect target');
+            res.writeHead(403).end('unexpected redirect');
+        });
+        const gateway = createServer((_req, res) => {
+            requests.push('handshake');
+            res.writeHead(302, {location: address(target)}).end('redirect blocked');
+        });
+        function address(server: ReturnType<typeof createServer>) {
+            const addr = server.address();
+            assert.ok(addr && typeof addr === 'object');
+            return `http://127.0.0.1:${addr.port}`;
+        }
+        try {
+            for (const server of [target, gateway]) {
+                server.listen(0, '127.0.0.1');
+                await once(server, 'listening');
+            }
+            const socket = new BaseAPI(address(gateway))._initSocketV0(identity, 'projectId=test');
+            const error = new Promise(resolve => socket.on('error', resolve));
+            socket.socket.connect();
+            assert.equal(await error, 'redirect blocked');
+            assert.deepEqual(requests, ['handshake']);
+        } finally {
+            gateway.close();
+            target.close();
+        }
     });
 
     it('puts projectId on the real 0.9 handshake and exposes a 502 as an error', async () => {

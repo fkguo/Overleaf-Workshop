@@ -1,8 +1,8 @@
 diff --git a/node_modules/socket.io-client/lib/socket.js b/node_modules/socket.io-client/lib/socket.js
-index 07c1c3f..e208abc 100644
+index 07c1c3f..a3809f6 100644
 --- a/node_modules/socket.io-client/lib/socket.js
 +++ b/node_modules/socket.io-client/lib/socket.js
-@@ -152,11 +152,27 @@
+@@ -152,11 +152,32 @@
        if (this.isXDomain()) {
          xhr.withCredentials = true;
        }
@@ -17,20 +17,25 @@ index 07c1c3f..e208abc 100644
            xhr.onreadystatechange = empty;
  
            if (xhr.status == 200) {
-+            // extract set-cookie headers
-+            const matches = xhr.getAllResponseHeaders().match(/set-cookie:\s*([^\r\n]+)/gi);
-+            matches && matches.forEach(function (header) {
-+              const newCookie = header.split(':')[1].split(';')[0].trim();
-+              const optCookie = self.options['extraHeaders']['Cookie'];
-+              const mergedCookie = optCookie ? `${optCookie}; ${newCookie}` : newCookie;
-+              self.options['extraHeaders'] = self.options['extraHeaders'] || {};
-+              self.options['extraHeaders']['Cookie'] = mergedCookie;
-+            });
++            // xmlhttprequest excludes Set-Cookie from getAllResponseHeaders.
++            // Keep routing cookies on this handshake only, including rotated values.
++            var cookies = xhr.getResponseHeader('set-cookie');
++            if (cookies && self.options.extraHeaders) {
++              var headers = self.options.extraHeaders;
++              var pairs = new Map();
++              var values = (headers.Cookie || '').split(';').concat(cookies);
++              values.forEach(function (value) {
++                var pair = value.split(';', 1)[0].trim();
++                var eq = pair.indexOf('=');
++                if (eq > 0) pairs.set(pair.slice(0, eq), pair);
++              });
++              headers.Cookie = Array.from(pairs.values()).join('; ');
++            }
 +
              complete(xhr.responseText);
            } else if (xhr.status == 403) {
              self.onError(xhr.responseText);
-@@ -229,7 +245,7 @@
+@@ -229,7 +250,7 @@
          self.transport.ready(self, function () {
            self.connecting = true;
            self.publish('connecting', self.transport.name);
@@ -39,7 +44,7 @@ index 07c1c3f..e208abc 100644
  
            if (self.options['connect timeout']) {
              self.connectTimeoutTimer = setTimeout(function () {
-@@ -369,6 +385,12 @@
+@@ -369,6 +390,12 @@
      ].join('/') + '/?disconnect=1';
  
      xhr.open('GET', uri, false);
@@ -76,3 +81,20 @@ index 0dfa483..d878bbb 100644
  
      this.websocket.onopen = function () {
        self.onOpen();
+diff --git a/node_modules/socket.io-client/lib/transports/xhr.js b/node_modules/socket.io-client/lib/transports/xhr.js
+index 0625905..4e5f6ec 100644
+--- a/node_modules/socket.io-client/lib/transports/xhr.js
++++ b/node_modules/socket.io-client/lib/transports/xhr.js
+@@ -154,5 +154,11 @@
+     req.open(method || 'GET', this.prepareUrl() + query, true);
+-
++
++    var headers = this.socket.options.extraHeaders;
++    if (headers) {
++      req.setDisableHeaderCheck(true);
++      Object.entries(headers).forEach(([key, value]) => req.setRequestHeader(key, value));
++    }
++
+     if (method == 'POST') {
+       try {
+         if (req.setRequestHeader) {
