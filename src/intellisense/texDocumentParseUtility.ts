@@ -20,7 +20,7 @@ const unifiedParser: { parse: (content: string) => Ast.Root } = unifiedLaTeXPars
     flags: { autodetectExpl3AndAtLetter: true },
     macros: {
         addbibresource: {  // Takes one mandatory argument for biblatex
-            signature: 'm',
+            signature: 'o m',
         }
     }
 });
@@ -163,7 +163,7 @@ async function parseNode(
                     };
                     break;
                 case 'bibFile':
-                    argStr = argContentToStr(node.args?.[0]?.content || []);
+                    argStr = argContentToStr(node.args?.at(-1)?.content || []);
                     element = {
                         type: TeXElementType.BibFile,
                         name: node.content,

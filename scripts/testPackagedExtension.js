@@ -10,7 +10,7 @@ const { createInterface } = require('node:readline');
 
 // Only the server is simulated. Use the packaged provider, real host text
 // model, file change delivery, WorkspaceEdit, save and OT reconciliation.
-async function checkCollaboration(vscode, packagedRequire, history) {
+async function checkCollaboration(vscode, packagedRequire, history, bridge) {
     const { GlobalStateManager } = packagedRequire('./out/utils/globalStateManager');
     const { AgentEditor } = packagedRequire('./out/core/agentEditing');
     const ot = packagedRequire('./out/core/historyOt');
@@ -27,10 +27,11 @@ async function checkCollaboration(vscode, packagedRequire, history) {
     let submissions = 0;
     let handlers;
     let vfs;
+    let client;
     const socket = {
         generation: 1, isConnected: true, dispose() {},
         projectSession: {...sender, permissionsLevel: 'owner', protocolVersion: 2},
-        waitUntilConnected: async () => 1,
+        waitUntilConnected: async () => socket.generation,
         updateEventHandlers(value) { handlers = value; },
         joinDoc: async () => history
             ? {otType: 'history-ot', snapshot, version, updates: [], ranges: {}}
@@ -58,10 +59,115 @@ async function checkCollaboration(vscode, packagedRequire, history) {
             ({socket, api: {}, serverUrl: 'https://test.invalid', userId: 'test-user'});
         GlobalStateManager.getAuthenticatedUserId = () => 'test-user';
         vfs = await vscode.commands.executeCommand('remoteFileSystem.prefetch', uri);
-        vfs.root = {_id: project, members: [], owner: {_id: 'test-user'},
+        vfs.root = {_id: project, members: [], settings: {learnedWords: []}, spellCheckLanguage: '', owner: {_id: 'test-user'},
             rootFolder: [{_id: 'root', docs: [doc], folders: [], fileRefs: []}]};
         vfs.ensureChangesUsers = vfs.ensureCommentThreads = async () => undefined;
         handlers.onProjectJoined(socket.projectSession);
+        if (!history) {
+            const folder = vfs.root.rootFolder[0];
+            const bib = {_type:'doc', _id:'bib', name:'papers.bib',
+                remoteCache: '@article{Guo:2025-test, author="Jane Doe", title={Nested {QCD}}, year=2025}\n@misc{used,}'};
+            folder.folders.push({_id:'refs', name:'refs', _type:'folder', folders:[], fileRefs:[], docs:[bib]});
+            const lines = ['\\cite{ }', '\\citep[see][p. 2]{used, doe}', '\\cite{Guo:20-old}'];
+            const cite = {_type:'doc', _id:'cite', name:'cite.tex', remoteCache:lines.join('\n')};
+            folder.docs.push(cite);
+            vfs.root.rootDoc_id = cite._id;
+            const input = await vscode.workspace.openTextDocument(vfs.pathToUri(cite.name));
+            const complete = async (line, extra = 0) => {
+                const at = new vscode.Position(line, lines[line].indexOf('}', lines[line].indexOf('{')) - extra);
+                const list = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider', input.uri, at);
+                return list.items.filter(i => i.kind === vscode.CompletionItemKind.Reference);
+            };
+            assert.deepEqual((await complete(0)).map(i => i.insertText).sort(), ['Guo:2025-test', 'used']);
+            const [hit] = await complete(1);
+            assert.equal(hit.insertText, 'Guo:2025-test');
+            assert.match(hit.detail, /Jane Doe.*2025/);
+            assert.equal(hit.label.description, 'Nested QCD');
+            assert.equal(input.getText(hit.range.replacing ?? hit.range), 'doe');
+            const [middle] = await complete(2, 4);
+            assert.equal(input.getText(middle.range.replacing ?? middle.range), 'Guo:20-old');
+            bib.remoteCache = '@article{NewKey, title={Replacement}}';
+            assert.deepEqual((await complete(0)).map(i => i.insertText), ['NewKey']);
+            // An open text model must win over a different, cached server snapshot.
+            const openBib = await vscode.workspace.openTextDocument(vfs.pathToUri('refs', bib.name));
+            assert.match(openBib.getText(), /NewKey/);
+            bib.remoteCache = '@article{stale,}';
+            assert.deepEqual((await complete(0)).map(i => i.insertText), ['NewKey']);
+            console.log('PACKAGED_CITATIONS_OK', vscode.env.appName);
+            const chapter = {_type:'doc', _id:'chapter', name:'math.tex',
+                remoteCache: '\\begin{align}\n A &= B \\label{eq:a-b.1}\\\\\n T &= VGT \\label{kernel}\n\\end{align}'};
+            const chapterText = chapter.remoteCache;
+            delete chapter.remoteCache;
+            const openFile = vfs.openFile.bind(vfs);
+            let chapterReads = 0;
+            vfs.openFile = async (resource, purpose) => {
+                if (resource.path.endsWith('/refs/math.tex')) {
+                    if (!chapter.remoteCache) { assert.equal(purpose, 'index'); }
+                    chapterReads++;
+                    chapter.remoteCache ??= chapterText;
+                    return new TextEncoder().encode(chapter.remoteCache);
+                }
+                return openFile(resource, purpose);
+            };
+            folder.folders[0].docs.push(chapter);
+            folder.docs.push({_type:'doc', _id:'unread', name:'extra.tex'});
+            let requests = 0;
+            vfs.metadata = async () => {
+                requests++;
+                return {
+                    chapter: {labels:['old-key'], packages:{}},
+                    unread: {labels:['tab:other', 'plot'], packages:{}},
+                };
+            };
+            const refs = [
+                '\\eqref{}', 'Fig.~\\ref{ }', '\\ref{eq:a-wrong}', '\\Cref{plot, VGT}',
+                '\\section{Data}\\label{sec:data}',
+                '\\begin{figure}\\caption{Line shapes}\\label{plot}\\end{figure}',
+                '\\input{refs/math}',
+            ];
+            folder.docs.push({_type:'doc', _id:'refs-main', name:'refs.tex', remoteCache:refs.join('\n')});
+            const main = await vscode.workspace.openTextDocument(vfs.pathToUri('refs.tex'));
+            const suggestions = async (line, extra = 0) => {
+                const position = new vscode.Position(line, refs[line].indexOf('}') - extra);
+                const result = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider', main.uri, position);
+                return result.items.filter(item => item.kind === vscode.CompletionItemKind.Reference)
+                    .sort((a, b) => a.sortText.localeCompare(b.sortText));
+            };
+            const eqs = await suggestions(0);
+            assert.deepEqual(eqs.slice(0, 2).map(item => item.insertText), ['eq:a-b.1', 'kernel']);
+            assert.deepEqual(eqs.map(item => item.insertText).sort(), ['eq:a-b.1','kernel','plot','sec:data','tab:other']);
+            assert.equal(eqs[1].detail, 'refs/math.tex:3');
+            assert.match(eqs[1].documentation.value, /T &= VGT/);
+            const [fig] = await suggestions(1);
+            assert.equal(fig.insertText, 'plot');
+            assert.equal(fig.label.description, 'Line shapes');
+            const [middleRef] = await suggestions(2, 6);
+            assert.equal(middleRef.insertText, 'eq:a-b.1');
+            assert.equal(main.getText(middleRef.range.replacing ?? middleRef.range), 'eq:a-wrong');
+            assert.deepEqual((await suggestions(3)).map(i => i.insertText), ['kernel']);
+            assert.equal(requests, 1);
+            assert.equal(chapterReads, 1);
+            chapter.remoteCache = '\\begin{equation} E=mc^2 \\label{energy}\\end{equation}';
+            const refreshed = await suggestions(0);
+            assert.equal(refreshed[0].insertText, 'energy');
+            assert.ok(!refreshed.some(i => ['kernel', 'eq:a-b.1', 'old-key'].includes(i.insertText)));
+            const openMath = await vscode.workspace.openTextDocument(vfs.pathToUri('refs', chapter.name));
+            assert.match(openMath.getText(), /energy/);
+            chapter.remoteCache = '\\label{stale-server-label}';
+            const live = await suggestions(0);
+            assert.equal(live[0].insertText, 'energy');
+            assert.ok(!live.some(i => i.insertText === 'stale-server-label'));
+            vfs.openFile = openFile;
+            // Test accepting a command snippet also requests the label menu.
+            folder.docs = folder.docs.filter(item => item._id !== 'unread');
+            const commands = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider',
+                main.uri, new vscode.Position(0, 5));
+            for (const name of ['\\ref{}', '\\eqref{}']) {
+                const snippet = commands.items.find(item => item.label === name);
+                assert.equal(snippet?.command?.command, 'editor.action.triggerSuggest', name);
+            }
+            console.log('PACKAGED_REFERENCES_OK', vscode.env.appName);
+        }
         const document = await vscode.workspace.openTextDocument(uri);
         const editor = await vscode.window.showTextDocument(document);
         assert.equal(document.getText(), 'one two three');
@@ -83,60 +189,121 @@ async function checkCollaboration(vscode, packagedRequire, history) {
         editor.selection = new vscode.Selection(0, 7, 0, 10);
         let target;
         if (vscode.cursor?.mcp?.registerServer) {
-            const transport = packagedRequire('./out/core/agentTransport');
-            const start = transport.startAgentTransport;
-            try {
-                transport.startAgentTransport = async (mcp, tools) => {
-                    const registered = await start(mcp, tools);
-                    target = tools;
-                    return registered;
-                };
-                await vscode.commands.executeCommand('overleaf-workshop.shareWithAgent');
-                assert.ok(target, 'Grok Build Agent tools were not registered');
-            } finally {
-                transport.startAgentTransport = start;
+            assert.equal(await vscode.commands.executeCommand('overleaf-workshop.shareWithAgent'), 'chat-requested');
+            assert.ok(bridge.server, 'Grok Build Agent tools were not registered');
+            // Check native discovery before the independent stdio test client
+            // can request the tool list itself. Some offline hosts lack MCP.
+            if (!history && process.env.OVERLEAF_TEST_NATIVE_MCP === '1') {
+                const deadline = Date.now() + 60000;
+                while (!bridge.discovered && Date.now() < deadline) {
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                }
+                assert.ok(bridge.discovered, 'Grok Build did not request Overleaf tools');
+                console.log('PACKAGED_NATIVE_MCP_DISCOVERY_OK', vscode.env.appName);
             }
+            client = await connectAgent(bridge.server);
+            target = {
+                async read() {
+                    const result = await client.request('tools/call', {name: 'overleaf_read', arguments: {}});
+                    if (result.isError) { throw new Error(result.content[0].text); }
+                    return JSON.parse(result.content[0].text);
+                },
+                async replace(revision, oldText, newText) {
+                    const result = await client.request('tools/call', {
+                        name: 'overleaf_replace', arguments: {revision, oldText, newText},
+                    });
+                    assert.ok(!result.isError, result.content[0].text);
+                    assert.match(result.content[0].text, /confirmed by Overleaf/);
+                },
+            };
         } else {
             target = new AgentEditor(document, editor.selection, vfs);
         }
-        const read = target.read();
+        const read = await target.read();
         assert.equal(read.text, 'two');
         await target.replace(read.revision, 'two', '中文');
         assert.equal(snapshot.content, 'TSRone 中文 three');
         assert.equal(document.getText(), snapshot.content);
+        if (vscode.cursor?.mcp?.registerServer) {
+            const active = await vscode.window.showTextDocument(document);
+            active.selection = new vscode.Selection(0, 0, 0, 0);
+            assert.equal(await vscode.commands.executeCommand('overleaf-workshop.shareWithAgent'), 'chat-requested');
+            const file = await target.read();
+            assert.equal(file.scope, 'file');
+            assert.equal(file.text, document.getText());
+            await target.replace(file.revision, 'three', 'three edited');
+            assert.equal(document.getText(), 'TSRone 中文 three edited');
+            assert.equal(snapshot.content, document.getText());
+            console.log('PACKAGED_CHAT_COMMANDS_OK', vscode.env.appName, project);
+        }
         await vscode.commands.executeCommand('overleaf-workshop.stopAgentEditing');
+        if (client) {
+            await assert.rejects(target.read(), /No Overleaf text/);
+            console.log('PACKAGED_MCP_EDITOR_OK', vscode.env.appName, project);
+        }
         insert('!', true);
         await vfs.documentRemoteUpdateQueues.get(doc._id);
-        assert.equal(document.getText(), 'TSRone 中文 three!');
+        assert.equal(document.getText(), client ? 'TSRone 中文 three edited!' : 'TSRone 中文 three!');
         assert.equal(await document.save(), true);
         assert.equal(document.isDirty, false);
-        assert.equal(submissions, 1);
+        assert.equal(submissions, client ? 2 : 1);
+        if (!history) {
+            const { SocketRequestError } = packagedRequire('./out/api/socketRequest');
+            const apply = socket.applyOtUpdate;
+            const append = text => editor.edit(edit => edit.insert(document.positionAt(document.getText().length), text));
+            // Simulate the transport reconnect while keeping the actual host
+            // model, change events, provider stat checks and save participants.
+            vfs.forceFreshConnection = () => {
+                vfs.invalidateDocumentSessions(vfs.root);
+                socket.generation++;
+                vfs.publicId = 'reconnected-' + socket.generation;
+                socket.projectSession = {...socket.projectSession, generation: socket.generation, publicId: vfs.publicId};
+            };
+            for (const reload of [false, true]) {
+                const before = submissions;
+                const expected = snapshot.content + ' α';
+                socket.applyOtUpdate = async (id, update) => {
+                    assert.equal(id, doc._id);
+                    assert.equal(update.v, version);
+                    snapshot = {content: applyTextOperations(snapshot.content, update.op)};
+                    submissions++;
+                    version++;
+                    throw new SocketRequestError('timeout', 'simulated lost confirmation', true);
+                };
+                assert.ok(await append(' α'));
+                const deadline = Date.now() + 10000;
+                while ((submissions === before || vfs.documentWrites.size) && Date.now() < deadline) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                }
+                assert.equal(snapshot.content, expected);
+                assert.equal(vfs.pendingDocumentUpdates.size, 1);
+                socket.applyOtUpdate = apply;
+                if (reload) {
+                    await vfs.reloadRemoteDocument(document);
+                    assert.equal(vfs.pendingDocumentUpdates.size, 0);
+                }
+                assert.equal(submissions, before + 1);
+                assert.ok(await append(' β'));
+                assert.equal(await document.save(), true);
+                assert.equal(document.isDirty, false);
+                assert.equal(snapshot.content, expected + ' β');
+                assert.equal(document.getText(), snapshot.content);
+                assert.equal(submissions, before + 2);
+                assert.equal(vfs.pendingDocumentUpdates.size, 0);
+                console.log('PACKAGED_RECONNECT_OK', vscode.env.appName, {reload});
+            }
+        }
         console.log('PACKAGED_COLLABORATION_OK', vscode.env.appName, project);
     } finally {
+        client?.close();
         vfs?.dispose();
         GlobalStateManager.initSocketIOAPI = initSocketIOAPI;
         GlobalStateManager.getAuthenticatedUserId = getAuthenticatedUserId;
     }
 }
 
-async function checkAgentTransport(packagedRequire) {
-    const { startAgentTransport } = packagedRequire('./out/core/agentTransport');
-    let config;
-    let unregistered;
-    let text = 'abc';
-    const transport = await startAgentTransport({
-        registerServer(value) { config = value; },
-        unregisterServer(name) { unregistered = name; },
-    }, {
-        read() { return { revision: '1', text }; },
-        async replace(revision, oldText, newText) {
-            assert.equal(revision, '1');
-            assert.equal(oldText, text);
-            text = newText;
-            return 'ok';
-        },
-    });
-    const { command, args, env } = config.server;
+async function connectAgent(server) {
+    const { command, args, env } = server;
     const child = spawn(command, args, {env: {...process.env, ...env}, stdio: ['pipe', 'pipe', 'inherit']});
     const lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
     let id = 0;
@@ -151,9 +318,41 @@ async function checkAgentTransport(packagedRequire) {
     }
     const timeout = setTimeout(() => child.kill(), 10000);
     try {
-        assert.ok((await request('initialize', {protocolVersion: '2025-06-18'})).capabilities.tools);
+        const hello = await request('initialize', {protocolVersion: '2025-06-18'});
+        assert.ok(hello.capabilities.tools);
+        assert.match(hello.instructions, /overleaf_read and overleaf_replace/);
         child.stdin.write(JSON.stringify({jsonrpc: '2.0', method: 'notifications/initialized'}) + '\n');
         assert.deepEqual((await request('tools/list')).tools.map(tool => tool.name), ['overleaf_read', 'overleaf_replace']);
+        return {request, close() { clearTimeout(timeout); child.kill(); }};
+    } catch (error) {
+        clearTimeout(timeout);
+        child.kill();
+        throw error;
+    }
+}
+
+async function checkAgentTransport(packagedRequire) {
+    const { startAgentTransport } = packagedRequire('./out/core/agentTransport');
+    let config;
+    let unregistered;
+    let text = 'abc';
+    const states = [];
+    const transport = await startAgentTransport({
+        registerServer(value) { config = value; },
+        unregisterServer(name) { unregistered = name; },
+    }, {
+        read() { return { revision: '1', text }; },
+        async replace(revision, oldText, newText) {
+            assert.equal(revision, '1');
+            assert.equal(oldText, text);
+            text = newText;
+            return 'ok';
+        },
+    }, ready => states.push(ready));
+    assert.deepEqual(states, []);
+    const {request, close} = await connectAgent(config.server);
+    try {
+        assert.deepEqual(states, [true]);
         const read = await request('tools/call', {name: 'overleaf_read'});
         assert.equal(JSON.parse(read.content[0].text).text, 'abc');
         const replaced = await request('tools/call', {
@@ -162,12 +361,11 @@ async function checkAgentTransport(packagedRequire) {
         assert.equal(replaced.content[0].text, 'ok');
         assert.equal(text, '中文\nabc');
     } finally {
-        clearTimeout(timeout);
+        close();
         transport.dispose();
-        child.kill();
     }
     assert.equal(unregistered, config.name);
-    if (process.platform !== 'win32') { assert.equal(fs.existsSync(path.dirname(args[1])), false); }
+    if (process.platform !== 'win32') { assert.equal(fs.existsSync(path.dirname(config.server.args[1])), false); }
 }
 
 exports.run = async function () {
@@ -216,8 +414,27 @@ exports.run = async function () {
     assert.ok(commands.includes('overleaf-workshop.stopAgentEditing'));
     await checkAgentTransport(packagedRequire);
     console.log('PACKAGED_AGENT_STDIO_OK', vscode.env.appName, typeof vscode.cursor?.mcp?.registerServer);
-    await checkCollaboration(vscode, packagedRequire, false);
-    await checkCollaboration(vscode, packagedRequire, true);
+    // Capture the actual stdio launch config without replacing the editor tools.
+    const transport = packagedRequire('./out/core/agentTransport');
+    const original = transport.startAgentTransport;
+    const bridge = {};
+    transport.startAgentTransport = (mcp, tools, onDiscovery) => original({
+        registerServer(config) {
+            assert.ok(!bridge.server, 're-registered tools between shares');
+            bridge.server = config.server;
+            return mcp.registerServer(config);
+        },
+        unregisterServer: name => mcp.unregisterServer(name),
+    }, tools, ready => {
+        bridge.discovered = ready;
+        onDiscovery(ready);
+    });
+    try {
+        await checkCollaboration(vscode, packagedRequire, false, bridge);
+        await checkCollaboration(vscode, packagedRequire, true, bridge);
+    } finally {
+        transport.startAgentTransport = original;
+    }
     const spell = vscode.workspace.getConfiguration('cSpell');
     if (vscode.extensions.getExtension('streetsidesoftware.code-spell-checker')) {
         const schemes = spell.get('enabledSchemes');

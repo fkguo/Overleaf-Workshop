@@ -8,9 +8,11 @@ export interface CursorMcp {
     registerServer(config: {
         name: string,
         server: {command: string, args: string[], env: Record<string, string>},
-    }): void;
-    unregisterServer(name: string): void;
+    }): void | PromiseLike<void>;
+    unregisterServer(name: string): void | PromiseLike<void>;
 }
+
+const instructions = 'Overleaf is a virtual workspace. For the shared document, use overleaf_read and overleaf_replace instead of local paths, shell or file tools. Only the explicitly shared selection or file is accessible.';
 
 const tools = [
     {
@@ -55,7 +57,7 @@ async function handleRequest(line: string, target: AgentTools) {
     switch (method) {
         case 'initialize':
             return {id, result: {
-                protocolVersion: '2025-06-18', capabilities: {tools: {}},
+                protocolVersion: '2025-06-18', capabilities: {tools: {}}, instructions,
                 serverInfo: {name: 'overleaf-workshop', version: '1.0.0'},
             }};
         case 'ping': return {id, result: {}};
@@ -86,15 +88,20 @@ async function handleRequest(line: string, target: AgentTools) {
 export class AgentEditError extends Error {}
 
 /** Private IPC only. No text, login data or project URI in the launch configuration. */
-export async function startAgentTransport(mcp: CursorMcp, target: AgentTools) {
+export async function startAgentTransport(mcp: CursorMcp, target: AgentTools,
+    onDiscovery?: (ready: boolean) => void) {
     const directory = process.platform === 'win32' ? undefined : mkdtempSync(join(tmpdir(), 'ow-'));
     const endpoint = directory ? join(directory, 'agent') : '\\\\.\\pipe\\ow-' + randomUUID();
     const clients = new Set<Socket>();
+    const discovered = new Set<Socket>();
     const name = 'overleaf-workshop';
     let stopped = false;
     const server = createServer(socket => {
         clients.add(socket);
-        socket.on('close', () => clients.delete(socket));
+        socket.on('close', () => {
+            clients.delete(socket);
+            if (discovered.delete(socket) && !discovered.size && !stopped) { onDiscovery?.(false); }
+        });
         socket.on('error', () => socket.destroy());
         socket.setEncoding('utf8');
         let buffer = '';
@@ -109,6 +116,10 @@ export async function startAgentTransport(mcp: CursorMcp, target: AgentTools) {
                 void handleRequest(line, target).then(response => {
                     if (response && !socket.destroyed) {
                         socket.write(JSON.stringify({jsonrpc: '2.0', ...response}) + '\n');
+                        if (response.result && 'tools' in response.result && !discovered.has(socket)) {
+                            discovered.add(socket);
+                            if (discovered.size === 1) { onDiscovery?.(true); }
+                        }
                     }
                 }).catch(() => socket.destroy());
             }
@@ -127,7 +138,7 @@ export async function startAgentTransport(mcp: CursorMcp, target: AgentTools) {
             server.once('error', reject);
             server.listen(endpoint, () => { server.off('error', reject); resolve(); });
         });
-        mcp.registerServer({
+        await mcp.registerServer({
             name, server: {
                 command: process.execPath, args: [join(__dirname, 'agentStdio.js'), endpoint],
                 // eslint-disable-next-line @typescript-eslint/naming-convention
@@ -141,6 +152,6 @@ export async function startAgentTransport(mcp: CursorMcp, target: AgentTools) {
     return {dispose() {
         if (stopped) { return; }
         close();
-        mcp.unregisterServer(name);
+        void Promise.resolve(mcp.unregisterServer(name)).catch(() => {});
     }};
 }

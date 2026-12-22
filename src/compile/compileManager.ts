@@ -257,6 +257,7 @@ export class CompileManager {
     readonly status: vscode.StatusBarItem;
     private readonly compileRunGate = new CompileRunGate();
     private diagnosticProvider: CompileDiagnosticProvider;
+    private diagnosticsRevision = 0;
     private readonly pdfWillOpenTrigger: vscode.Disposable;
     private readonly pdfViewerReadyTrigger: vscode.Disposable;
     private readonly pdfViewDisposedTrigger: vscode.Disposable;
@@ -281,6 +282,7 @@ export class CompileManager {
         transition: PdfCompileTransition,
     };
     private suppressCompileOnSave = 0;
+    private readonly savingInputs = new Set<vscode.TextDocument>();
     private readonly rootSelectionRequests = new LatestRequestGate();
     private readonly previewRoots = new Map<string, {uri: vscode.Uri, rootDocId: string}>();
     private readonly compiledRoots = new Map<string, string | undefined>();
@@ -506,7 +508,7 @@ export class CompileManager {
     }
 
     async update(
-        status: CompileStatus|'compiling'|'idle'|'alert',
+        status: CompileStatus|'compiling'|'idle'|'alert'|'unsaved',
         projectUri?: vscode.Uri,
         isCurrent: () => boolean = () => true,
     ) {
@@ -519,6 +521,13 @@ export class CompileManager {
             const compilerName = vfs.getCompiler()?.name || '';
             this.status.tooltip = new vscode.MarkdownString();
             switch (status) {
+                case 'unsaved':
+                    this.status.text = `$(warning) ${vscode.l10n.t('Unsaved changes')}`;
+                    this.status.tooltip.appendMarkdown(vscode.l10n.t(
+                        'Compilation paused. Save the pending project changes and resolve any conflicts. The preview shows the previous build.',
+                    ));
+                    this.status.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+                    break;
                 case 'idle':
                     this.status.text = `${compilerName}`;
                     this.status.tooltip.appendMarkdown(`\`${rootDocName}\``);
@@ -632,51 +641,47 @@ export class CompileManager {
             // path runs. From here on, the pre-compile PDF cannot be restored
             // as SyncTeX-compatible even if a later diagnostic read fails.
             pdfTransition.buildMayHaveChanged = true;
-        }
-        let hasDiagnosticError = false;
-        if (outcome.outputsUpdated && outcome.hasLog) {
-            try {
-                hasDiagnosticError = await vscode.commands.executeCommand<boolean>(
-                    `${ROOT_NAME}.compileManager.compileErrorCheck`,
-                    compileUri,
-                    isCurrent,
-                ) ?? false;
-            } catch (error) {
-                // Diagnostics are auxiliary. A missing or expired output.log
-                // must not turn a successful PDF into a failed compile or start
-                // another server compile during project startup.
-                this.diagnosticProvider.clearDiagnostics(isCurrent);
-                console.warn('Unable to load Overleaf compile diagnostics.', error);
-            }
-            if (!isCurrent()) { return; }
-        } else if (outcome.outputsUpdated) {
-            // The current attempt published a new output set without a log.
-            // Diagnostics from an earlier build no longer have a trustworthy
-            // source artifact and must not remain visible.
-            this.diagnosticProvider.clearDiagnostics(isCurrent);
-        }
-
-        const displayStatus: CompileStatus = outcome.successful ?
-            (hasDiagnosticError ? 'failure' : 'success') : outcome.status;
-        await this.update(displayStatus, compileUri, isCurrent);
-        if (!isCurrent()) { return; }
-
-        if (outcome.validationProblems) {
-            console.warn('Overleaf compile validation problems.', outcome.validationProblems);
-        }
-
-        const { identifier } = parseUri(compileUri);
-        // A failed attempt leaves the VFS SyncTeX identity on the previous
-        // successful build, so the still-visible PDF can safely be re-enabled.
-        if (outcome.successful) {
+            // The output identity is already committed. Fetch the PDF immediately,
+            // in parallel with the log and any source lookups for diagnostics.
             this.scheduleCompiledPdfRefresh(
-                identifier,
+                parseUri(compileUri).identifier,
                 pdfTransition.buildGeneration,
                 pdfTransition.autoSourceGeneration,
                 capturedSourcePromise,
             );
         } else {
-            this.restorePdfSyncability(identifier, pdfTransition);
+            this.restorePdfSyncability(parseUri(compileUri).identifier, pdfTransition);
+        }
+        await this.update(outcome.successful ? 'success' : outcome.status, compileUri, isCurrent);
+        if (!isCurrent()) { return; }
+        if (outcome.validationProblems) {
+            console.warn('Overleaf compile validation problems.', outcome.validationProblems);
+        }
+        if (!outcome.outputsUpdated) { return; }
+        if (!outcome.hasLog) {
+            this.diagnosticProvider.clearDiagnostics(isCurrent);
+            return;
+        }
+
+        // Parsing output.log may involve network reads for many source files.
+        // It must not hold the compile gate. A newer run (even one with no
+        // outputs), stop or disposal revokes the right to publish these results.
+        const revision = this.diagnosticsRevision;
+        const currentDiagnostics = () => this.diagnosticsRevision === revision;
+        void this.publishDiagnostics(compileUri, outcome.successful, currentDiagnostics).catch(error => {
+            if (currentDiagnostics()) {
+                this.diagnosticProvider.clearDiagnostics(currentDiagnostics);
+                console.warn('Unable to load Overleaf compile diagnostics.', error);
+            }
+        });
+    }
+
+    private async publishDiagnostics(uri: vscode.Uri, successful: boolean, isCurrent: () => boolean) {
+        const hasErrors = await vscode.commands.executeCommand<boolean>(
+            `${ROOT_NAME}.compileManager.compileErrorCheck`, uri, isCurrent,
+        );
+        if (successful && hasErrors && isCurrent()) {
+            await this.update('failure', uri, isCurrent);
         }
     }
 
@@ -934,17 +939,41 @@ export class CompileManager {
         return true;
     }
 
-    private async saveAllForCompile() {
-        this.suppressCompileOnSave += 1;
-        try {
-            requireSavedCompileInputs(await vscode.workspace.saveAll());
-        } finally {
-            this.suppressCompileOnSave -= 1;
+    private async saveForCompile(project: vscode.Uri, localReplica: boolean, isCurrent: () => boolean) {
+        if (localReplica) {
+            // Local replicas still rely on the host's workspace save participants.
+            this.suppressCompileOnSave += 1;
+            try {
+                requireSavedCompileInputs(await vscode.workspace.saveAll());
+            } finally {
+                this.suppressCompileOnSave -= 1;
+            }
+            return;
         }
+        const key = projectConnectionKey(project.authority, project.query);
+        for (const document of vscode.workspace.textDocuments) {
+            if (!isCurrent()) { return; }
+            if (!document.isDirty || document.isClosed || this.projectKey(document.uri) !== key) { continue; }
+            this.savingInputs.add(document);
+            try {
+                requireSavedCompileInputs(await document.save());
+            } finally {
+                this.savingInputs.delete(document);
+            }
+        }
+        // A save participant or concurrent edit may leave a new dirty version.
+        requireSavedCompileInputs(!this.hasDirtyProjectDocument(project));
     }
 
-    private discardPendingSaveCoveredByCurrentRun() {
-        if (this.pendingCompileForce === false && this.pendingCompileTrigger === 'save') {
+    private projectKey(uri: vscode.Uri) {
+        if (uri.scheme !== ROOT_NAME) { return undefined; }
+        try { return projectConnectionKey(uri.authority, uri.query); }
+        catch { return undefined; }
+    }
+
+    private discardPendingSaveCoveredByCurrentRun(project: vscode.Uri) {
+        if (this.pendingCompileForce === false && this.pendingCompileTrigger === 'save'
+            && this.pendingCompileUri && this.projectKey(this.pendingCompileUri) === this.projectKey(project)) {
             this.pendingCompileForce = undefined;
             this.pendingCompileRequestKind = undefined;
             this.pendingCompileTrigger = undefined;
@@ -955,19 +984,10 @@ export class CompileManager {
 
     private hasDirtyProjectDocument(projectUri: vscode.Uri) {
         const projectKey = projectConnectionKey(projectUri.authority, projectUri.query);
-        return hasDirtyCompileSource(projectKey, vscode.workspace.textDocuments.map(document => {
-            if (document.uri.scheme !== ROOT_NAME) {
-                return {isDirty: document.isDirty};
-            }
-            try {
-                return {
-                    isDirty: document.isDirty,
-                    projectKey: projectConnectionKey(document.uri.authority, document.uri.query),
-                };
-            } catch {
-                return {isDirty: document.isDirty};
-            }
-        }));
+        return hasDirtyCompileSource(projectKey, vscode.workspace.textDocuments.map(document => ({
+            isDirty: document.isDirty && !document.isClosed,
+            projectKey: this.projectKey(document.uri),
+        })));
     }
 
     async compile(
@@ -1005,9 +1025,12 @@ export class CompileManager {
             let pdfTransition: PdfCompileTransition | undefined;
             let automaticAttemptKey: string | undefined;
             try {
-                uri = await CompileManager.check(requestedUri);
+                const origin = requestedUri ?? vscode.window.activeTextEditor?.document.uri
+                    ?? vscode.workspace.workspaceFolders?.[0]?.uri;
+                uri = await CompileManager.check(origin);
                 if (!isCurrent()) { return; }
                 this.activeCompileUri = uri;
+                this.diagnosticsRevision++;
                 if (!uri) {
                     this.status.hide();
                     return;
@@ -1021,13 +1044,20 @@ export class CompileManager {
                 pdfTransition = this.invalidateCompiledPdf(identifier);
                 this.activePdfTransition = {identifier, transition: pdfTransition};
 
-                // On project open, probe the last successful server build before
-                // saveAll. Otherwise the save event is suppressed by this active
-                // run and a newly saved edit could be left behind a stale cache.
+                // Preview restoration is read-only. A remote compile should
+                // neither save nor depend on unrelated windows or projects.
                 if (!previewOnly) {
-                    await this.saveAllForCompile(); // save all dirty files
+                    try {
+                        await this.saveForCompile(compileUri, origin?.scheme !== ROOT_NAME, isCurrent);
+                    } catch (error) {
+                        if (!isCurrent()) { return; }
+                        this.restorePdfSyncability(identifier, pdfTransition);
+                        console.warn('Overleaf compile stopped before submission.', error);
+                        await this.update('unsaved', compileUri, isCurrent);
+                        return;
+                    }
                     if (!isCurrent()) { return; }
-                    this.discardPendingSaveCoveredByCurrentRun();
+                    this.discardPendingSaveCoveredByCurrentRun(compileUri);
                 }
 
                 await this.update('compiling', compileUri, isCurrent);
@@ -1243,11 +1273,13 @@ export class CompileManager {
                 );
                 if (!isCurrent()) { return; }
                 if (cached?.successful || (hasCurrentBuild && this.isOutputIdentityUnchanged(transition))) {
+                    if (cached?.successful) { this.diagnosticsRevision++; }
                     this.compiledRoots.set(identifier, target.rootDocId);
                     this.scheduleCompiledPdfRefresh(identifier, transition.buildGeneration,
                         transition.autoSourceGeneration, undefined);
                     await pendingCompiledPdfRefresh[identifier]?.refreshPromise;
                 } else if (this.allowAutomaticPreviewCompile(target.uri, target.rootDocId)) {
+                    this.diagnosticsRevision++;
                     automaticAttemptKey = JSON.stringify([identifier, target.rootDocId]);
                     await this.update('compiling', target.uri, isCurrent);
                     if (!isCurrent()) { return; }
@@ -1316,6 +1348,7 @@ export class CompileManager {
 
     private async stopActiveCompile() {
         this.stoppingCompile = true;
+        this.diagnosticsRevision++;
         this.compileRunGate.cancel();
         const uri = this.activeCompileUri;
         const vfs = this.activeCompileVfs;
@@ -1922,6 +1955,7 @@ export class CompileManager {
         return [
             // register status bar
             this.status,
+            {dispose: () => { this.diagnosticsRevision++; }},
             this.pdfWillOpenTrigger,
             this.pdfViewerReadyTrigger,
             this.pdfViewDisposedTrigger,
@@ -1947,13 +1981,13 @@ export class CompileManager {
             vscode.commands.registerCommand(`${ROOT_NAME}.compileManager.setRootDoc`, () => this.setRootDoc()),
             // register compile conditions
             vscode.workspace.onDidSaveTextDocument(async (e) => {
-                if (this.suppressCompileOnSave > 0) { return; }
+                if (this.suppressCompileOnSave > 0 || this.savingInputs.has(e)) { return; }
                 const uri = await CompileManager.check.bind(this)(e.uri);
                 const vfs = uri && await this.vfsm.prefetch(uri);
                 const compileCondition = vscode.workspace.getConfiguration(`${ROOT_NAME}.compileOnSave`).get('enabled', true);
                 const postfixCondition = e.fileName.match(/\.tex$|\.sty$|\.cls$|\.bib$/i);
                 if (compileCondition && postfixCondition && vfs?.isInvisibleMode===false) {
-                    this.compile(false, 'save', uri);
+                    this.compile(false, 'save', e.uri);
                 }
             }),
             EventBus.on('compilerUpdateEvent', () => {

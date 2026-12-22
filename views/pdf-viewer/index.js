@@ -436,6 +436,9 @@
                     break;
                 case 'update':
                     updatePdf(message.content, message.pdfGeneration);
+                    if (message.pdfGeneration === pdfLoadGeneration) {
+                        vscode.postMessage({type: 'pdfReceived', pdfGeneration: pdfLoadGeneration});
+                    }
                     break;
                 case 'syncCode':
                     syncCode(message.content, message.pdfGeneration);

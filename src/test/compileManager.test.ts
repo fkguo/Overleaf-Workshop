@@ -733,6 +733,58 @@ describe('CompileManager automatic forward SyncTeX after compile', () => {
         assert.equal(vfs.outputIdentityGeneration, 3);
     });
 
+    it('publishes a successful PDF while diagnostic download is still blocked', async () => {
+        const fixture = projectFixture();
+        const actions: string[] = [];
+        const manager = createManager(createVfs({...successfulOutcome(), hasLog: true}, actions));
+        const viewer = registerPdfViewer(fixture, actions);
+        let finish!: () => void;
+        executeCommand = async () => new Promise<void>(resolve => { finish = resolve; });
+        const compiling = manager.compile(true, 'command', fixture.sourceUri);
+        await flushAsync();
+        try {
+            assert.ok(finish);
+            assert.equal(manager.inCompiling, false);
+            assert.equal(viewer.doc.generation, 2);
+        } finally {
+            finish();
+            await compiling;
+        }
+        await flushAsync();
+        assert.deepEqual(actions, ['refresh']);
+    });
+
+    it('does not let a slow diagnostic overwrite the next successful compile', async () => {
+        const fixture = projectFixture();
+        const vfs = createVfs({...successfulOutcome(), hasLog: true}, []);
+        const manager = createManager(vfs);
+        let finish!: (errors: boolean) => void;
+        let current!: () => boolean;
+        executeCommand = async (_command, _uri, guard) => {
+            current = guard as () => boolean;
+            return new Promise<boolean>(resolve => { finish = resolve; });
+        };
+        await manager.compile(true, 'command', fixture.sourceUri);
+        assert.equal(current(), true);
+        vfs.compile = async () => successfulOutcome();
+        await manager.compile(true, 'command', fixture.sourceUri);
+        assert.equal(current(), false);
+        finish(true);
+        await flushAsync();
+        assert.equal(statusItems.at(-1).text, 'pdfLaTex');
+    });
+
+    it('still reports errors from the current log without discarding its PDF', async () => {
+        const fixture = projectFixture();
+        const manager = createManager(createVfs({...successfulOutcome(), hasLog: true}, []));
+        const viewer = registerPdfViewer(fixture, []);
+        executeCommand = async () => true;
+        await manager.compile(true, 'command', fixture.sourceUri);
+        await flushAsync();
+        assert.match(statusItems.at(-1).text, /\$\(x\)/);
+        assert.equal(viewer.doc.generation, 2);
+    });
+
     it('refreshes an already-open output PDF before syncing to the captured TeX cursor', async () => {
         const fixture = projectFixture();
         const actions: string[] = [];
@@ -1349,15 +1401,18 @@ describe('CompileManager automatic forward SyncTeX after compile', () => {
         const fixture = projectFixture();
         const actions: string[] = [];
         const editor = setActiveEditor(fixture.sourceUri);
-        const saveAll = vscodeStub.workspace.saveAll;
-        try {
-            vscodeStub.workspace.saveAll = async () => { editor.document.version += 1; return true; };
-            const manager = createManager(createVfs(successfulOutcome(), actions));
-            registerPdfViewer(fixture, actions);
-            await manager.compile(true, 'command');
-            await flushAsync();
-            assert.deepEqual(actions, ['refresh', 'sync-request', 'syncCode']);
-        } finally { vscodeStub.workspace.saveAll = saveAll; }
+        editor.document.isDirty = true;
+        Object.assign(editor.document, {save: async () => {
+            editor.document.version++;
+            editor.document.isDirty = false;
+            return true;
+        }});
+        const manager = createManager(createVfs(successfulOutcome(), actions));
+        registerPdfViewer(fixture, actions);
+        await manager.compile(true, 'command');
+        await flushAsync();
+        assert.equal(editor.document.version, 2);
+        assert.deepEqual(actions, ['refresh', 'sync-request', 'syncCode']);
     });
 
     it('retries a changed viewport once and does not deliver the old SyncTeX response', async () => {
@@ -2205,6 +2260,57 @@ describe('CompileManager command arguments and main-document preview selection',
             publishedRoot: () => publishedRoot};
     }
 
+    it('saves only dirty documents in the target project even when another save would fail', async () => {
+        const s = setup();
+        const editor = setActiveEditor(s.fixture.sourceUri);
+        editor.document.isDirty = true;
+        let saved = 0;
+        Object.assign(editor.document, {save: async () => {
+            saved++;
+            editor.document.isDirty = false;
+            for (const listener of saveListeners) { await listener(editor.document); }
+            return true;
+        }});
+        let unrelated = 0;
+        const fail = async () => { unrelated++; return false; };
+        vscodeStub.workspace.saveAll = fail;
+        vscodeStub.workspace.textDocuments.push(
+            {uri: projectFixture().sourceUri, isDirty: true, save: fail},
+            {uri: {...s.reply, authority: 'other.invalid'}, isDirty: true, save: fail},
+            {uri: {scheme: 'file'}, isDirty: true, save: fail},
+        );
+        await s.command(s.fixture.sourceUri);
+        assert.equal(unrelated, 0);
+        assert.equal(saved, 1);
+        assert.equal(s.calls.length, 1);
+    });
+
+    it('keeps the previous PDF when a project draft cannot be saved safely', async () => {
+        const s = setup();
+        const editor = setActiveEditor(s.fixture.sourceUri);
+        vscodeStub.workspace.saveAll = async () => false;
+        Object.assign(editor.document, {isDirty: true, save: async () => false});
+        const viewer = registerPdfViewer(s.fixture, []);
+        await s.command(s.fixture.sourceUri);
+        assert.equal(s.calls.length, 0);
+        assert.equal(viewer.doc.generation, 1);
+        assert.equal(editor.document.isDirty, true);
+        assert.match(statusItems.at(-1).text, /unsaved/i);
+    });
+
+    it('blocks compilation if an editor has already changed again after save', async () => {
+        const s = setup();
+        const editor = setActiveEditor(s.fixture.sourceUri);
+        Object.assign(editor.document, {isDirty: true, save: async () => {
+            editor.document.version++;
+            return true;
+        }});
+        await s.command(s.fixture.sourceUri);
+        assert.equal(s.calls.length, 0);
+        assert.equal(editor.document.isDirty, true);
+        assert.match(statusItems.at(-1).text, /unsaved/i);
+    });
+
     it('executes the actual editor-title callback with (resourceUri, editorContext), twice without edits', async () => {
         const s = setup();
         setActiveEditor(s.fixture.sourceUri);
@@ -2212,7 +2318,7 @@ describe('CompileManager command arguments and main-document preview selection',
         await s.command(s.reply, {groupId: 1});
         assert.deepEqual(s.calls.map(args => [args[0], args[3], args[4]]),
             [[true, 'reply2.tex', 'manual'], [true, 'reply2.tex', 'manual']]);
-        assert.equal(saves, 2);
+        assert.equal(saves, 0);
     });
 
     it('supports the palette, malformed non-resource context, and internal startup callback contracts', async () => {
@@ -2223,7 +2329,7 @@ describe('CompileManager command arguments and main-document preview selection',
         await s.command('initial-project', makeUri(s.fixture.identifier, []));
         assert.deepEqual(s.calls.map(args => [args[3], args[4]]),
             [['main.tex', 'manual'], ['main.tex', 'manual'], ['main.tex', 'automatic']]);
-        assert.equal(saves, 2);
+        assert.equal(saves, 0);
     });
 
     it('keeps save-triggered compilation registered and automatic', async () => {
@@ -2333,7 +2439,7 @@ describe('CompileManager command arguments and main-document preview selection',
         assert.equal(saves, 0);
         await s.manager.compile(false, 'save', s.chapter);
         assert.equal(s.calls.at(-1)![3], 'reply2.tex');
-        assert.equal(saves, 1);
+        assert.equal(saves, 0);
     });
 
     it('reselects the current main after closing the preview and switching TeX tabs', async () => {

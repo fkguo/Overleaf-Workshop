@@ -208,6 +208,43 @@ describe('PdfDocument refresh generations', () => {
         assert.ok(controllerIndex > lifecycleIndex);
     });
 
+    it('resends only the latest missed PDF when a retained preview becomes visible', async () => {
+        const provider = new PdfViewEditorProvider({} as any);
+        (provider as any).getHtmlForWebview = async () => '';
+        const doc = new PdfDocument({scheme: 'overleaf-workshop', path: '/p/.output/output.pdf'} as any);
+        let receive!: (msg: any) => void;
+        let state!: (event: any) => void;
+        const delivered: number[] = [];
+        const panel = {
+            visible: true, active: false,
+            webview: {
+                onDidReceiveMessage: (listener: any) => { receive = listener; },
+                postMessage: async (message: any) => {
+                    if (!panel.visible) { return false; }
+                    if (message.type === 'update') { delivered.push(message.pdfGeneration); }
+                    return true;
+                },
+            },
+            onDidDispose: () => ({}),
+            onDidChangeViewState: (listener: any) => { state = listener; },
+        };
+        await provider.resolveCustomEditor(doc, panel as any);
+        receive({type: 'ready'});
+        let reads = 0;
+        readFile = async () => new Uint8Array([++reads]);
+        panel.visible = false;
+        state({webviewPanel: panel});
+        await doc.refresh();
+        await doc.refresh();
+        panel.visible = true;
+        state({webviewPanel: panel});
+        receive({type: 'pdfReceived', pdfGeneration: 2});
+        panel.active = true;
+        state({webviewPanel: panel});
+        assert.deepEqual(delivered, [2]);
+        assert.equal(reads, 2);
+    });
+
     it('tells the user to reopen a terminally failed PDF preview', async () => {
         readFile = async () => Buffer.from('</head>');
         shownErrors.length = 0;

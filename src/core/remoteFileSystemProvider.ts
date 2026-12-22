@@ -345,6 +345,8 @@ type EditorDocumentBase = {
     providerStat?: ProviderDocumentStat,
     causality: RealtimeEditorBridgeState,
     historyCausality?: HistoryRealtimeEditorBridgeState,
+    /** Local events only, never a writable remote base while the sender is unknown. */
+    disconnectedTail?: RealtimeEditorBridgeState,
     /** Same-window editor with no outstanding operation when the transport dropped. */
     reconnect?: {documentVersion: number, dirty: boolean},
     /** Survives proven save commits, but not reloads or invalidation. In memory only. */
@@ -1075,6 +1077,18 @@ export class VirtualFileSystem extends vscode.Disposable {
             });
         } catch {
             return undefined;
+        }
+    }
+
+    private retainDisconnectedTail(active: EditorDocumentBase): void {
+        const local = active.causality;
+        if (!local.valid || !local.inflightToken || active.historyCausality) { return; }
+        const pending = this.pendingDocumentUpdates.get(active.bufferId);
+        if (pending && pending.docId === active.identity.docId
+            && pending.submissionToken === local.inflightToken
+            && pending.socketGeneration === local.socketGeneration
+            && pending.confirmationVersion === undefined) {
+            active.disconnectedTail = {...local};
         }
     }
 
@@ -2080,6 +2094,16 @@ export class VirtualFileSystem extends vscode.Disposable {
                     active.persistence = undefined;
                     active.providerStat = this.snapshotDocumentProviderStat(current);
                     this.stageEditorBase(document.uri, current, next.remoteContent);
+                }
+            } else if (!active.causality.valid && active.disconnectedTail
+                && active.disconnectedTail.inflightToken === this.pendingDocumentUpdates.get(active.bufferId)?.submissionToken) {
+                // Preserve exact user events across a disconnect, without
+                // re-enabling transmission or inferring edits from snapshots.
+                const tail = active.disconnectedTail;
+                if (changes.length > 0) {
+                    active.disconnectedTail = recordLocalEditorChange(tail, document.version, changes, document.getText());
+                } else if (document.getText() !== tail.editorContent || document.version !== tail.documentVersion) {
+                    active.disconnectedTail = {...tail, valid: false};
                 }
             } else if (changes.length === 0) {
                 // onDidChangeTextDocument also reports dirty-state and encoding
@@ -3154,10 +3178,22 @@ export class VirtualFileSystem extends vscode.Disposable {
             return;
         }
         this.recoveryNotifications.add(key);
+        try {
+            await this.reloadRemoteEditor(document);
+        } finally {
+            this.recoveryNotifications.delete(key);
+        }
+    }
+
+    /** Called with the recovery notification lock held by either UI entry point. */
+    private async reloadRemoteEditor(document: vscode.TextDocument): Promise<void> {
+        const uri = document.uri;
         const originalBufferId = this.editorBufferIds.get(document);
         const originalBuffer = originalBufferId ? this.editorBuffers.get(originalBufferId) : undefined;
         const originalDocId = originalBuffer?.document === document
             ? originalBuffer.docId : this.cachedDocumentIdForUri(uri);
+        const originalBase = originalBufferId ? this.activeEditorBases.get(originalBufferId) : undefined;
+        const pending = originalBufferId ? this.pendingDocumentUpdates.get(originalBufferId) : undefined;
         const originalVersion = document.version;
         const originalText = document.getText();
         const stillOpen = () => !document.isClosed && this.exactOpenDocument(uri) === document;
@@ -3175,7 +3211,7 @@ export class VirtualFileSystem extends vscode.Disposable {
         try {
             this.assertAuthenticatedAccount(uri);
             const parsed = parseUri(uri);
-            if (this.disposed || uri.scheme !== ROOT_NAME || !/\.tex$/i.test(uri.path)
+            if (this.disposed || uri.scheme !== ROOT_NAME || (!pending && !/\.tex$/i.test(uri.path))
                 || parsed.serverName !== this.serverName || parsed.projectId !== this.projectId
                 || !draftStillCurrent()) {
                 throw new Error('The selected Overleaf editor cannot be uniquely identified');
@@ -3194,9 +3230,19 @@ export class VirtualFileSystem extends vscode.Disposable {
                     && !vscode.workspace.textDocuments.some(other => other !== document && !other.isClosed
                         && this.cachedDocumentIdForUri(other.uri) === docId);
             };
+            // Only the settled, unacknowledged operation of this exact buffer
+            // can be abandoned by an explicit reload. Never bypass a running save.
+            const recoverable = pending && originalBuffer?.document === document
+                && pending.bufferId === originalBufferId && pending.docId === docId
+                && originalBase?.identity.otType === 'sharejs-text-ot'
+                && pending.otType !== 'history-ot' && !this.isInvisibleMode
+                && pending.update && this.pendingDocumentUpdateHasSafeRevisions(pending)
+                && pending.confirmationVersion === undefined ? pending : undefined;
             const hasPendingWrite = () => this.documentWrites.has(`doc:${docId}`)
                 || this.documentWrites.has(`path:${this.projectId}:${parsed.pathParts.join('/')}`)
-                || [...this.pendingDocumentUpdates.values()].some(pending => pending.docId === docId)
+                || (pending !== undefined && (!recoverable || pending.confirmationVersion !== undefined
+                    || this.pendingDocumentUpdates.get(pending.bufferId) !== pending))
+                || [...this.pendingDocumentUpdates.values()].some(other => other.docId === docId && other !== recoverable)
                 || this.pendingConditionalDocumentUpdates.has(docId)
                 || this.currentDocument(docId).historyOtSession?.getState().hasPendingOperation === true
                 || [...this.liveEditorSubmissions.values()].some(state => state.running
@@ -3215,17 +3261,43 @@ export class VirtualFileSystem extends vscode.Disposable {
             const recovered = await this.provenanceStore.recoverCold(identity, originalText);
             checkBeforeRead();
             if (recovered.kind === 'invalid' || recovered.kind === 'ambiguous'
-                || (recovered.kind === 'valid' && recovered.record.pendingWrite !== undefined)) {
+                || (pending ? recovered.kind !== 'valid'
+                    || recovered.record.recordName !== pending.provenanceRecordName
+                    || !this.pendingRecordMatches(recovered.record, pending)
+                    : recovered.kind === 'valid' && recovered.record.pendingWrite !== undefined)) {
                 throw new Error('Saved recovery records are ambiguous or contain an unconfirmed write; keep the draft and recovery copies');
             }
-            const needsConfirmation = document.isDirty || !originalBufferId || !this.activeEditorBases.has(originalBufferId)
+            const verifyPending = async () => {
+                if (!pending) { return; }
+                const found = await this.provenanceStore.resolveCurrentRecord(pending.provenanceRecordName, {
+                    identity, bufferIncarnationId: pending.bufferId, baseVersion: pending.baseVersion,
+                    baseText: pending.baseContent, dirtyText: originalText,
+                });
+                checkBeforeRead();
+                if (found.kind !== 'valid' || !this.pendingRecordMatches(found.record, pending)) {
+                    throw new Error('The pending recovery record no longer matches this draft');
+                }
+            };
+            const pendingHeadIsSafe = (doc: DocumentEntity, text: string) => !pending
+                || (doc.otType === 'sharejs-text-ot' && isNonnegativeSafeInteger(doc.version)
+                    && doc.version >= pending.update.v && doc.version >= pending.baseVersion
+                    && (doc.version !== pending.baseVersion || text === pending.baseContent));
+            const needsConfirmation = pending || document.isDirty || !originalBase
                 || this.unboundEditorIncarnations.has(document);
             let compared: {version: number | undefined, text: string} | undefined;
             if (needsConfirmation) {
-                // Comparing a live draft must not rejoin/reset its OT session.
-                const current = await this.ensureDocumentSession(docId);
+                // A timed-out session's cache may predate the missing ACK.
+                // A normal live draft, on the other hand, must keep its session.
+                if (pending) { await verifyPending(); }
+                const current = pending ? await this.joinFreshDocumentSession(docId) : await this.ensureDocumentSession(docId);
                 checkBeforeRead();
+                if (!pendingHeadIsSafe(current.doc, current.content)) {
+                    throw new Error('The remote revision is inconsistent with the pending write');
+                }
                 compared = {version: current.doc.version, text: current.content};
+            }
+            if (compared && !(pending && originalText === compared.text
+                && originalText === pending.desiredContent && compared.version === pending.update.v + 1)) {
                 await showRecoveryComparison(uri, originalText, compared.text);
                 const proceed = vscode.l10n.t('Save Copy and Reload Remote');
                 const choice = await vscode.window.showWarningMessage(
@@ -3242,10 +3314,12 @@ export class VirtualFileSystem extends vscode.Disposable {
                 ) !== reload) { return; }
                 checkBeforeRead();
             }
+            if (pending) { await verifyPending(); }
             const authoritative = await this.joinFreshDocumentSession(docId);
             const version = authoritative.doc.version;
             const text = authoritative.content;
             const remoteStillCurrent = () => canRead() && !hasPendingWrite()
+                && pendingHeadIsSafe(authoritative.doc, text)
                 && isNonnegativeSafeInteger(version)
                 && this.documentMatchesAuthority(authoritative.doc, version, text);
             if (!draftStillCurrent() || !remoteStillCurrent()
@@ -3258,14 +3332,20 @@ export class VirtualFileSystem extends vscode.Disposable {
             }
             // A whole-document replacement is a remote read, not a local OT
             // operation. Quarantine it before change callbacks can schedule a send.
-            this.forgetTextDocument(document);
+            if (!pending) { this.forgetTextDocument(document); }
             this.unboundEditorIncarnations.add(document);
-            const replaced = text === originalText || await editor.edit(edit => {
-                edit.replace(new vscode.Range(document.positionAt(0), document.positionAt(originalText.length)), text);
-            });
+            let replaced = false;
+            try {
+                replaced = text === originalText || await editor.edit(edit => {
+                    edit.replace(new vscode.Range(document.positionAt(0), document.positionAt(originalText.length)), text);
+                });
+            } finally {
+                if (pending && !replaced && draftStillCurrent()) { this.unboundEditorIncarnations.delete(document); }
+            }
             if (!replaced || !stillOpen() || document.getText() !== text || !remoteStillCurrent()) {
                 throw new Error('The editor could not be reloaded safely; its current text remains unsaved');
             }
+            if (pending) { this.forgetTextDocument(document); }
             this.unboundEditorIncarnations.delete(document);
             this.stageEditorBase(uri, authoritative.doc, text);
             const rebound = this.observeEditorBuffer(document);
@@ -3274,10 +3354,22 @@ export class VirtualFileSystem extends vscode.Disposable {
                 await this.acceptEditorBase({
                     ...rebound, documentVersion: document.version, content: text,
                 }, authoritative.doc, version!, text);
+                const active = this.activeEditorBases.get(rebound.bufferId);
+                if (active && document.isDirty && originalBase?.providerStat) {
+                    // The host still compares the next save to its last accepted stat.
+                    active.providerStat = originalBase.providerStat;
+                }
             } catch (error) {
                 this.forgetTextDocument(document);
                 this.unboundEditorIncarnations.add(document);
                 throw error;
+            }
+            if (pending && this.pendingDocumentUpdates.get(pending.bufferId) === pending) {
+                // Retire only the abandoned incarnation. This is not an ACK.
+                this.pendingDocumentUpdates.delete(pending.bufferId);
+                await this.provenanceStore.discardReloadedPendingWrite(
+                    pending.provenanceRecordName, this.pendingWritePayload(pending), originalText,
+                );
             }
         } catch (error) {
             const choice = await vscode.window.showErrorMessage(vscode.l10n.t(
@@ -3287,8 +3379,6 @@ export class VirtualFileSystem extends vscode.Disposable {
             if (choice === saveCopy && stillOpen()) {
                 await saveLocalCopy(document.getText(), stillOpen);
             }
-        } finally {
-            this.recoveryNotifications.delete(key);
         }
     }
 
@@ -3392,6 +3482,13 @@ export class VirtualFileSystem extends vscode.Disposable {
                 const needsNewBinding = !buffer || this.unboundEditorIncarnations.has(document);
                 if (!canLocateRemote() || (choice === reloadRemote && !canReloadBound())) {
                     throw new Error('The recovery target or connection changed; request recovery again');
+                }
+                const pending = buffer && this.pendingDocumentUpdates.get(buffer.bufferId);
+                if (choice === reloadRemote && pending && pending.otType !== 'history-ot') {
+                    // Saving the replacement through the timed-out owner would
+                    // misclassify remote text as new local keystrokes.
+                    await this.reloadRemoteEditor(document);
+                    return;
                 }
                 const blockedVersion = document.version;
                 const blockedText = document.getText();
@@ -3705,6 +3802,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                 active.saveLineage = undefined;
                 this.editorSaveReceipts.delete(active.bufferId);
                 this.editorSaveIntents.delete(active.bufferId);
+                this.retainDisconnectedTail(active);
                 active.causality = {...active.causality, valid: false};
                 const pending = this.historyPendingForDocument(active.identity.docId);
                 const preserveHistoryRecovery = pending?.bufferId === active.bufferId
@@ -3736,6 +3834,7 @@ export class VirtualFileSystem extends vscode.Disposable {
         this.invalidateRemoteCausality(docId);
         this.activeEditorBases.forEach((active, bufferId) => {
             if (active.identity.docId === docId) {
+                this.retainDisconnectedTail(active);
                 this.invalidateEditorBase(active);
                 this.remoteEditorTransactionMap().delete(bufferId);
                 this.cleanEditorRefreshMap().delete(bufferId);
@@ -3818,10 +3917,13 @@ export class VirtualFileSystem extends vscode.Disposable {
                 && history.editorContent === buffer.document.getText()
                 ? active.providerStat : undefined;
         }
+        const local = active.causality.valid ? active.causality : active.disconnectedTail;
         return active.identity.otType === 'sharejs-text-ot'
-            && active.causality.valid
-            && active.causality.documentVersion === buffer.document.version
-            && active.causality.editorContent === buffer.document.getText()
+            && local?.valid
+            && (local === active.causality || (local.inflightToken !== undefined
+                && local.inflightToken === this.pendingDocumentUpdates.get(buffer.bufferId)?.submissionToken))
+            && local.documentVersion === buffer.document.version
+            && local.editorContent === buffer.document.getText()
             ? active.providerStat : undefined;
     }
 
@@ -6020,7 +6122,13 @@ export class VirtualFileSystem extends vscode.Disposable {
         return results;
     }
 
-    async openFile(uri: vscode.Uri): Promise<Uint8Array> {
+    async openFile(uri: vscode.Uri, purpose: 'editor' | 'index' = 'editor'): Promise<Uint8Array> {
+        // Background indexing must not stage an editor base or change the history view.
+        const opened = (doc?: DocumentEntity, content?: string) => {
+            if (purpose === 'index') { return; }
+            if (doc && content !== undefined) { this.stageProviderRead(uri, doc, content); }
+            EventBus.fire('fileWillOpenEvent', {uri});
+        };
         const {fileType, fileEntity} = await this._resolveUri(uri);
         if (!fileEntity) {
             throw vscode.FileSystemError.FileNotFound();
@@ -6030,13 +6138,11 @@ export class VirtualFileSystem extends vscode.Disposable {
             const doc = fileEntity as DocumentEntity;
             if (doc.remoteCache!==undefined) {
                 const content = doc.remoteCache;
-                this.stageProviderRead(uri, doc, content);
-                EventBus.fire('fileWillOpenEvent', {uri});
+                opened(doc, content);
                 return new TextEncoder().encode(content);
             } else {
                 const {doc: joinedDoc, content} = await this.ensureDocumentSession(doc._id);
-                this.stageProviderRead(uri, joinedDoc, content);
-                EventBus.fire('fileWillOpenEvent', {uri});
+                opened(joinedDoc, content);
                 return new TextEncoder().encode(content);
             }
         } else if (fileType==='outputs') {
@@ -6061,7 +6167,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                 )
                 .then((res) => {
                     if (res.type==='success') {
-                        EventBus.fire('fileWillOpenEvent', {uri});
+                        opened();
                         return res.content ?? new Uint8Array(0);
                     }
                     throw vscode.FileSystemError.Unavailable(uri);
@@ -6072,7 +6178,7 @@ export class VirtualFileSystem extends vscode.Disposable {
             const identity = await GlobalStateManager.authenticate(this.context, this.serverName);
             const res = await this.api.getFile(identity, this.projectId, fileId);
             if (res.type==='success') {
-                EventBus.fire('fileWillOpenEvent', {uri});
+                opened();
                 return res.content ?? new Uint8Array(0);
             }
             throw vscode.FileSystemError.Unavailable(uri);
@@ -8181,7 +8287,7 @@ export class VirtualFileSystem extends vscode.Disposable {
         if (desiredContent !== pending.desiredContent) {
             const ledger = this.remoteDocumentCausality.get(docId);
             const active = this.activeEditorBases.get(witness.bufferId);
-            const local = active?.causality;
+            const local = active?.disconnectedTail ?? active?.causality;
             const laterOperations = local?.pendingOperations.map(operation => ({...operation}));
             const exactAppliedOutcome = pending.update.v === pending.baseVersion
                 && retrySessionVersion === pending.baseVersion + 1
@@ -8197,6 +8303,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                 exactObservedTail = Boolean(
                     active
                     && local
+                    && (!active.disconnectedTail || local.valid)
                     && active.bufferId === witness.bufferId
                     && active.identity.docId === docId
                     && local.socketGeneration === pending.socketGeneration
@@ -8262,6 +8369,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                     'later local input cannot be rebound to the exact applied remote witness',
                 );
             }
+            active.disconnectedTail = undefined;
             active.causality = rebound;
             pending.confirmationVersion = pending.update.v;
             const reconciled = await this.reconcileConfirmedPending(
@@ -9771,7 +9879,13 @@ export class VirtualFileSystem extends vscode.Disposable {
         const rootResourcePath = this.compileRootResourcePath(rootDocId);
         const identity = await GlobalStateManager.authenticate(this.context, this.serverName);
         if (!isCurrent()) { return undefined; }
-        const res = await this.api.getCachedCompile(identity, this.projectId);
+        let res = await this.api.getCachedCompile(identity, this.projectId);
+        // This read-only endpoint has a five-second deadline and no HTTP
+        // retries. Retry one local timeout, never the compile POST itself.
+        if (res.type === 'error' && res.message === 'This operation was aborted'
+            && isCurrent() && sourceRevision === this.sourceRevision) {
+            res = await this.api.getCachedCompile(identity, this.projectId);
+        }
         if (
             !isCurrent() ||
             sourceRevision !== this.sourceRevision

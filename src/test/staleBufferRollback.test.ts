@@ -417,6 +417,30 @@ describe('stale-buffer rollback safety', () => {
         }
     });
 
+    it('does not stage an editor read or open history while indexing a bibliography', async () => {
+        const server = new DeterministicRealtimeServer();
+        const text = '@article{paper, year={2024}}';
+        addProject(server, text);
+        const harness = createHarness(server);
+        const {EventBus: eventBus} = require('../utils/eventBus') as typeof import('../utils/eventBus');
+        const opened: unknown[] = [];
+        const listener = eventBus.on('fileWillOpenEvent', event => opened.push(event.uri));
+        try {
+            for (let i = 0; i < 2; i++) {
+                const bytes = await harness.vfs.openFile(harness.uri, 'index');
+                assert.equal(new TextDecoder().decode(bytes), text);
+                assert.equal(harness.vfs.stagedEditorBases.size, 0);
+                assert.equal(harness.vfs.pendingReadTickets.size, 0);
+                assert.deepEqual(opened, []);
+            }
+            await harness.vfs.openFile(harness.uri);
+            assert.deepEqual(opened, [harness.uri]);
+            assert.equal(server.capturedUpdates.length, 0);
+        } finally {
+            listener.dispose();
+        }
+    });
+
     it('supports a standard provider read-write-read without an open editor', async () => {
         const base = '@article{old}\n';
         const desired = `${base}@article{new}\n`;
@@ -1483,70 +1507,74 @@ describe('stale-buffer rollback safety', () => {
         harness.dispose();
     });
 
-    it('replays only post-commit input after an outcome-unknown live update is found applied', async () => {
-        const base = 'aaaa';
-        const first = 'aaaab';
-        const final = 'aaaaab';
-        const server = new DeterministicRealtimeServer();
-        addProject(server, base, PROJECT_A, 'Live Unknown Applied', 5);
-        const harness = await createEventWiredProviderProject({
-            server,
-            storage: new HarnessStorage(),
-            windowId: 'live-unknown-applied',
-            projectId: PROJECT_A,
+    for (const afterReconnect of [false, true]) {
+        it('replays only post-commit input typed ' + (afterReconnect ? 'after reconnect' : 'before disconnect')
+            + ' once an outcome-unknown live update is found applied', async () => {
+            const base = 'aaaa';
+            const first = 'aaaab';
+            const final = 'aaaaab';
+            const server = new DeterministicRealtimeServer();
+            addProject(server, base, PROJECT_A, 'Live Unknown Applied', 5);
+            const harness = await createEventWiredProviderProject({
+                server,
+                storage: new HarnessStorage(),
+                windowId: 'live-unknown-applied',
+                projectId: PROJECT_A,
+            });
+            assert.equal(new TextDecoder().decode(await harness.provider.readFile(harness.uri)), base);
+            const editor = new SimulatedDirtyEditor(harness.uri, base);
+            editor.openClean(harness.events);
+
+            const originalApply = harness.socket.applyOtUpdate.bind(harness.socket);
+            let releaseFailure!: () => void;
+            let failureReached!: () => void;
+            const failureGate = new Promise<void>(resolve => { releaseFailure = resolve; });
+            const failureStarted = new Promise<void>(resolve => { failureReached = resolve; });
+            harness.socket.applyOtUpdate = async (...args: Parameters<typeof originalApply>) => {
+                try {
+                    return await originalApply(...args);
+                } catch (error) {
+                    failureReached();
+                    await failureGate;
+                    throw error;
+                }
+            };
+            server.loseNextAckAfterCommit();
+            editor.editThroughEvents(first, harness.events);
+            await failureStarted;
+            assert.equal(server.text(PROJECT_A), first);
+            // Repeated text makes a snapshot-only diff ambiguous: the exact user
+            // event inserted at offset 0, while a prefix/suffix heuristic would
+            // choose offset 4. Recovery must retain the observed event position.
+            if (!afterReconnect) { editor.replaceRangeThroughEvents(0, 0, 'a', harness.events); }
+            releaseFailure();
+            await waitUntil(
+                () => harness.socket.isConnected && server.capturedUpdates.length === 1,
+                'the outcome-unknown live update did not reach reconnect recovery',
+            );
+            await harness.vfs.init();
+            await settleAsyncWork();
+
+            if (afterReconnect) { editor.replaceRangeThroughEvents(0, 0, 'a', harness.events); }
+            assert.equal(editor.text, final);
+            const recovered = await editor.saveThroughProvider(harness.provider, harness.events);
+
+            assert.equal(recovered.saved, true, String(recovered.error));
+            assert.equal(editor.dirty, false);
+            assert.equal(server.capturedUpdates.length, 2, 'the original update must not be resent');
+            assert.equal(
+                applyTextOperations(base, server.capturedUpdates[0].update.op),
+                first,
+            );
+            assert.equal(
+                applyTextOperations(first, server.capturedUpdates[1].update.op),
+                final,
+            );
+            assert.deepEqual(server.capturedUpdates[1].update.op, [{p: 0, i: 'a'}]);
+            assert.equal(server.text(PROJECT_A), final);
+            harness.dispose();
         });
-        assert.equal(new TextDecoder().decode(await harness.provider.readFile(harness.uri)), base);
-        const editor = new SimulatedDirtyEditor(harness.uri, base);
-        editor.openClean(harness.events);
-
-        const originalApply = harness.socket.applyOtUpdate.bind(harness.socket);
-        let releaseFailure!: () => void;
-        let failureReached!: () => void;
-        const failureGate = new Promise<void>(resolve => { releaseFailure = resolve; });
-        const failureStarted = new Promise<void>(resolve => { failureReached = resolve; });
-        harness.socket.applyOtUpdate = async (...args: Parameters<typeof originalApply>) => {
-            try {
-                return await originalApply(...args);
-            } catch (error) {
-                failureReached();
-                await failureGate;
-                throw error;
-            }
-        };
-        server.loseNextAckAfterCommit();
-        editor.editThroughEvents(first, harness.events);
-        await failureStarted;
-        assert.equal(server.text(PROJECT_A), first);
-        // Repeated text makes a snapshot-only diff ambiguous: the exact user
-        // event inserted at offset 0, while a prefix/suffix heuristic would
-        // choose offset 4. Recovery must retain the observed event position.
-        editor.replaceRangeThroughEvents(0, 0, 'a', harness.events);
-        assert.equal(editor.text, final);
-        releaseFailure();
-        await waitUntil(
-            () => harness.socket.isConnected && server.capturedUpdates.length === 1,
-            'the outcome-unknown live update did not reach reconnect recovery',
-        );
-        await harness.vfs.init();
-        await settleAsyncWork();
-
-        const recovered = await editor.saveThroughProvider(harness.provider, harness.events);
-
-        assert.equal(recovered.saved, true, String(recovered.error));
-        assert.equal(editor.dirty, false);
-        assert.equal(server.capturedUpdates.length, 2, 'the original update must not be resent');
-        assert.equal(
-            applyTextOperations(base, server.capturedUpdates[0].update.op),
-            first,
-        );
-        assert.equal(
-            applyTextOperations(first, server.capturedUpdates[1].update.op),
-            final,
-        );
-        assert.deepEqual(server.capturedUpdates[1].update.op, [{p: 0, i: 'a'}]);
-        assert.equal(server.text(PROJECT_A), final);
-        harness.dispose();
-    });
+    }
 
     it('keeps later input dirty when an outcome-unknown live update has no exact applied witness', async () => {
         const base = 'abc';

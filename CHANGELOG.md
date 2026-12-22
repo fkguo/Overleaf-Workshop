@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.5] - 2026-12-22
+
+### Added
+
+- Search citation suggestions by key, author, title, year, journal, DOI or arXiv identifier. Suggestions include unsaved bibliography edits and support multiple citations in one command.
+- Preview equations, captions and headings when completing references. `\eqref` prioritizes equations and shows the matching row in an `align` environment. `\ref` uses nearby text to rank labels.
+
+### Changed
+
+- Show the shared file or selection in the Grok Build chat draft and display the sharing status in the editor. The accompanying instructions direct the Agent to the Overleaf tools for remote files.
+
+### Fixed
+
+- After a connection drops during a save, retain subsequent typing. When the remote revision and local edits can be verified, send only the remaining changes.
+- Let **Reload Remote** recover a timed-out save in the same tab without submitting the replacement text as another edit. If the draft differs, compare it with the remote text and save a local copy before replacing it.
+- Refresh the PDF after a successful build without waiting for log analysis. Hidden previews refresh when reopened. Compiling a remote project saves only that project's files and keeps the previous preview if a save fails.
+
 ## [0.16.4] - 2026-12-20
 
 ### Changed

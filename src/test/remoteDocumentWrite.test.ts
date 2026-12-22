@@ -1,5 +1,7 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 import {strict as assert} from 'assert';
+import {createConnection} from 'net';
+import {createInterface} from 'readline';
 import {SocketRequestError} from '../api/socketRequest';
 import {RealtimeFatalError} from '../api/socketio';
 import {
@@ -473,7 +475,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         joinFreshDocumentSession: async () => {
             doc.version = remoteVersion;
             doc.remoteCache = remoteText;
-            vfs.startRemoteCausality(docId, remoteVersion, remoteText, 1);
+            vfs.startRemoteCausality(docId, remoteVersion, remoteText, vfs.socket.generation);
             return {doc, content: remoteText};
         },
         showDocumentRecovery: () => {},
@@ -1667,6 +1669,107 @@ describe('History OT VFS join gate', () => {
         assert.equal(harness.getRemoteText(), 'abcde');
         assert.equal(harness.historySubmissions.length, 2);
         assert.equal(vfs.pendingDocumentUpdates.size, 0);
+    });
+
+    it('advertises tools in a trusted remote workspace before sharing but refuses access', async () => {
+        const api = vscodeStub as any;
+        const workspace = api.workspace;
+        const original = {...workspace};
+        let trust!: () => void;
+        let folders!: () => void;
+        let registrations = 0;
+        let endpoint = '';
+        let removed = '';
+        api.cursor = {mcp: {
+            registerServer(config: any) { registrations++; endpoint = config.server.args[1]; },
+            unregisterServer(name: string) { removed = name; },
+        }};
+        workspace.isTrusted = false;
+        workspace.workspaceFolders = [{uri: makeUri('/Example')}];
+        workspace.onDidGrantWorkspaceTrust = (fn: () => void) => { trust = fn; return new DisposableStub(); };
+        workspace.onDidChangeWorkspaceFolders = (fn: () => void) => { folders = fn; return new DisposableStub(); };
+        const registration = agentModule.registerAgentEditing({} as any);
+        const tick = () => new Promise(resolve => setImmediate(resolve));
+        try {
+            await tick();
+            assert.equal(registrations, 0);
+            workspace.workspaceFolders = [{uri: makeUri('/Example', 'file')}];
+            workspace.isTrusted = true;
+            trust();
+            await tick();
+            assert.equal(registrations, 0);
+            workspace.workspaceFolders = [{uri: makeUri('/Example')}];
+            folders();
+            folders();
+            await tick();
+            assert.equal(registrations, 1);
+            const client = createConnection(endpoint);
+            try {
+                const replies = createInterface({input: client})[Symbol.asyncIterator]();
+                const request = async (method: string, params = {}) => {
+                    client.write(JSON.stringify({jsonrpc: '2.0', id: 1, method, params}) + '\n');
+                    return JSON.parse((await replies.next()).value).result;
+                };
+                assert.equal((await request('tools/list')).tools.length, 2);
+                const read = await request('tools/call', {name: 'overleaf_read'});
+                assert.ok(read.isError);
+                assert.match(read.content[0].text, /No Overleaf text/);
+                const edit = await request('tools/call', {name: 'overleaf_replace',
+                    arguments: {revision: 'fake', oldText: 'one', newText: 'two'}});
+                assert.ok(edit.isError);
+                assert.match(edit.content[0].text, /No Overleaf text/);
+            } finally {
+                client.destroy();
+            }
+        } finally {
+            registration.dispose();
+            delete api.cursor;
+            for (const key of Object.keys(workspace)) {
+                if (!(key in original)) { delete workspace[key]; }
+            }
+            Object.assign(workspace, original);
+        }
+        await tick();
+        assert.equal(removed, 'overleaf-workshop');
+    });
+
+    it('adds only the selected text or the exact remote file to the current Agent draft', async () => {
+        const original = vscodeStub.commands.executeCommand;
+        const calls: any[][] = [];
+        vscodeStub.commands.executeCommand = async (...args) => { calls.push(args); };
+        const uri = makeUri('/project/sections/test.tex');
+        const selection = {isEmpty: false, start: {line: 2, character: 4}, end: {line: 3, character: 1}};
+        const document = {uri, languageId: 'latex', getText: (range: any) => {
+            assert.equal(range, selection);
+            return 'one\n二';
+        }};
+        try {
+            await agentModule.attachToAgentChat(document as any, selection as any, () => true);
+            await agentModule.attachToAgentChat(document as any, {isEmpty: true} as any, () => true);
+            await agentModule.attachToAgentChat(document as any, {isEmpty: true} as any, () => false);
+            const [guide, selected] = calls[0][1].codeSelections;
+            assert.equal(guide.uri.scheme, 'file');
+            assert.match(guide.uri.path, /Overleaf-Tools[.]md$/);
+            assert.match(guide.rawText, /virtual editor/);
+            assert.match(guide.rawText, /overleaf_read/);
+            assert.match(guide.rawText, /overleaf_replace/);
+            assert.ok(!guide.rawText.includes('test.tex'));
+            assert.deepEqual(selected, {
+                uri, rawText: 'one\n二', text: '```latex\none\n二\n```',
+                range: {selectionStartLineNumber: 3, selectionStartColumn: 5, positionLineNumber: 4, positionColumn: 2},
+            });
+            assert.deepEqual(calls.map(call => call[0]), [
+                'composer.addsymbolstocomposer', 'composer.addsymbolstocomposer',
+                'composer.addfilestocomposer', 'composer.addsymbolstocomposer',
+            ]);
+            assert.equal(calls[0][1].codeSelections.length, 2);
+            for (const call of [calls[1], calls[3]]) {
+                assert.deepEqual(call[1].codeSelections.map((item: any) => item.rawText), [guide.rawText]);
+            }
+            assert.deepEqual(calls[2], ['composer.addfilestocomposer', uri, {useExactResource: true}]);
+        } finally {
+            vscodeStub.commands.executeCommand = original;
+        }
     });
 
     it('changes only the shared selection through a tracked History submission', async () => {
@@ -3059,7 +3162,7 @@ describe('remote document exact-base write gate', () => {
                 options.afterBackup?.();
             };
             vscodeStub.window.showWarningMessage = async (_message, ...items) => {
-                if (options.manual && !items[0]?.modal) {
+                if (items.includes('Save Copy and Reload Remote') && !items[0]?.modal) {
                     return options.replace ? 'Save Copy and Reload Remote' : undefined;
                 }
                 confirmations += 1;
@@ -3119,6 +3222,100 @@ describe('remote document exact-base write gate', () => {
         assert.equal(harness.vfs.unboundEditorIncarnations.has(harness.document), true);
         assert.equal(harness.vfs.editorBufferIds.get(harness.document), undefined);
         return harness;
+    }
+
+    async function timedOutDraft(withTail = true) {
+        const timeout = new SocketRequestError('timeout', 'lost version confirmation', true);
+        const options: HarnessOptions = {remoteText: 'abc', remoteVersion: 942, versionError: timeout};
+        const harness = makeHarness(options);
+        harness.doc.providerMtime = 1000;
+        harness.doc.providerSize = 3;
+        const bufferId = await confirmBase(harness, 'abc');
+        const providerStat = harness.vfs.activeEditorBases.get(bufferId).providerStat;
+        await assert.rejects(write(harness, 'abc first'), error => error === timeout);
+        options.versionError = undefined;
+        harness.vfs.publicId = 'public-2';
+        harness.vfs.socket.generation = 2;
+        harness.vfs.socket.projectSession = {
+            publicId: 'public-2', permissionsLevel: 'owner', protocolVersion: 2, generation: 2,
+        };
+        if (withTail) {
+            harness.document.setDirtyText('abc first + tail');
+            observeDirtyChange(harness);
+        }
+        assert.deepEqual(providerStat, {mtime: 1000, size: 3});
+        assert.deepEqual(harness.vfs.dirtyEditorProviderStat(harness.uri, harness.doc), providerStat);
+        return {harness, bufferId, providerStat};
+    }
+
+    it('rebinds an identical timed-out draft at the next revision without a replacement or save', async () => {
+        const {harness, bufferId} = await timedOutDraft(false);
+        const result = await recoverWithUI(harness, {action: 'Reload Remote'});
+        assert.equal(result.edits + result.saves + result.confirmations + result.backups.length, 0);
+        assert.equal(harness.vfs.pendingDocumentUpdates.has(bufferId), false);
+        assert.equal((await harness.store.recoverCold(harness.identity, 'abc first')).kind, 'missing');
+        await write(harness, 'abc first');
+        assert.equal(harness.submissions.length, 1);
+        await write(harness, 'abc first + next');
+        assert.equal(harness.getRemoteText(), 'abc first + next');
+    });
+
+    it('lets a timed-out draft retry reload after a refused editor edit', async () => {
+        const {harness, bufferId} = await timedOutDraft();
+        await recoverWithUI(harness, {manual: true, replace: true, failEdit: true});
+        assert.equal(harness.vfs.pendingDocumentUpdates.has(bufferId), true);
+        assert.equal(harness.vfs.editorBufferIds.get(harness.document), bufferId);
+        assert.equal(harness.document.getText(), 'abc first + tail');
+        const retry = await recoverWithUI(harness, {manual: true, replace: true});
+        assert.deepEqual(retry.errors, []);
+        assert.equal(retry.edits, 1);
+        assert.equal(harness.vfs.pendingDocumentUpdates.has(bufferId), false);
+    });
+
+    for (const manual of [false, true]) {
+        it('reloads a timed-out draft without resubmitting, then saves in the same tab via '
+            + (manual ? 'toolbar' : 'error popup'), async () => {
+            const {harness, bufferId, providerStat} = await timedOutDraft();
+            harness.setRemoteText('abc first + collaborator');
+            harness.setRemoteVersion(944);
+            harness.doc.providerMtime = 1234567;
+            const result = await recoverWithUI(harness, {manual, action: 'Reload Remote', replace: true});
+            assert.deepEqual(result.comparisons, [{draft: 'abc first + tail', remote: 'abc first + collaborator'}]);
+            assert.deepEqual(result.backups, ['abc first + tail']);
+            assert.equal(result.confirmations, 1);
+            assert.equal(result.saves, 0);
+            assert.equal(result.edits, 1);
+            assert.equal(harness.submissions.length, 1);
+            assert.equal(harness.vfs.pendingDocumentUpdates.has(bufferId), false);
+            assert.equal(harness.document.getText(), 'abc first + collaborator');
+            assert.deepEqual(harness.vfs.dirtyEditorProviderStat(harness.uri, harness.doc), providerStat);
+            await write(harness, 'abc first + collaborator + next');
+            assert.equal(harness.getRemoteText(), 'abc first + collaborator + next');
+            assert.equal(harness.submissions.length, 2);
+            assert.equal(harness.submissions[1].update.v, 944);
+        });
+    }
+
+    for (const failure of ['cancel', 'backup failed', 'typing', 'remote moved', 'stale remote', 'marker changed']) {
+        it('preserves the timed-out draft and pending intent on ' + failure, async () => {
+            const {harness, bufferId} = await timedOutDraft();
+            const pending = harness.vfs.pendingDocumentUpdates.get(bufferId);
+            if (failure === 'stale remote') { harness.setRemoteVersion(942); }
+            if (failure === 'marker changed') { await harness.store.clearPendingWrite(pending.provenanceRecordName); }
+            const result = await recoverWithUI(harness, {
+                action: 'Reload Remote', replace: true, cancelConfirmation: failure === 'cancel',
+                backupFailure: failure === 'backup failed',
+                beforeConfirm: () => {
+                    if (failure === 'typing') { harness.document.setDirtyText('still typing'); }
+                    if (failure === 'remote moved') { harness.setRemoteVersion(944); }
+                },
+            });
+            assert.equal(result.edits, 0);
+            assert.equal(result.saves, 0);
+            assert.equal(harness.submissions.length, 1);
+            assert.equal(harness.vfs.pendingDocumentUpdates.get(bufferId), pending);
+            assert.equal(harness.document.getText(), failure === 'typing' ? 'still typing' : 'abc first + tail');
+        });
     }
 
     it('toolbar reload reads a fresh clean remote head without saving or submitting a replacement', async () => {
@@ -5162,6 +5359,38 @@ describe('remote document exact-base write gate', () => {
 });
 
 describe('Compile preview cache and explicit root safety', () => {
+    it('recovers from one cache timeout without posting a compile or clearing source dirt', async () => {
+        const harness = makeHarness();
+        let reads = 0;
+        harness.vfs.isDirty = true;
+        harness.vfs.api = {getCachedCompile: async () => ++reads === 1
+            ? {type: 'error', message: 'This operation was aborted'}
+            : {type: 'success', compile: {
+                status: 'success', options: {rootResourcePath: null},
+                outputFiles: [{path: 'output.pdf', url: '/build/current/output/output.pdf', build: 'current', editorId: 'editor'}],
+            }}};
+        await harness.vfs.adoptCachedCompile(false, false, undefined, () => true, false);
+        assert.equal(reads, 2);
+        assert.equal(harness.vfs.outputBuildId, 'current');
+        assert.equal(harness.vfs.isDirty, true);
+    });
+
+    it('bounds cache timeout recovery and never retries a cancelled lookup', async () => {
+        for (const cancel of [true, false]) {
+            const harness = makeHarness();
+            let reads = 0;
+            harness.vfs.api = {getCachedCompile: async () => {
+                reads++;
+                return {type: 'error', message: 'This operation was aborted'};
+            }};
+            const result = harness.vfs.adoptCachedCompile(false, false, undefined, () => !cancel || !reads);
+            if (cancel) { assert.equal(await result, undefined); }
+            else { await assert.rejects(result, /Unable to query/); }
+            assert.equal(reads, cancel ? 1 : 2);
+            assert.equal(harness.vfs.outputIdentityGeneration, 0);
+        }
+    });
+
     for (const message of ['401: Unauthorized', '403: Forbidden', '503: Offline', 'fetch failed', 'invalid JSON']) {
         it(`does not misclassify a failed cache probe as missing output: ${message}`, async () => {
             const harness = makeHarness();

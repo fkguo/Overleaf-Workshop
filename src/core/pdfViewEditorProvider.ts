@@ -106,14 +106,25 @@ export class PdfViewEditorProvider implements vscode.CustomEditorProvider<PdfDoc
         const updateLoadState = () => webviewPanel.webview.postMessage({type: 'pdfLoadError', failed: doc.loadFailed});
         const loadStateListener = doc.onDidChangeLoadState(updateLoadState);
 
-        const updateWebview = () => {
-            if (doc.cache.byteLength !== 0) {
-                webviewPanel.webview.postMessage({
-                    type: 'update',
-                    content: doc.cache.buffer,
-                    pdfGeneration: doc.generation,
-                });
-            }
+        // A retained webview can miss a post while hidden and never send
+        // another 'ready'. Remember receipt, not just successful dispatch.
+        let received = 0;
+        let disposed = false;
+        let deliveryRetry: NodeJS.Timeout | undefined;
+        const updateWebview = (allowRetry = true) => {
+            const generation = doc.generation;
+            if (disposed || received === generation || !doc.cache.byteLength) { return; }
+            const missed = () => {
+                if (!allowRetry || disposed || generation !== doc.generation ||
+                    received === generation || !webviewPanel.visible) { return; }
+                clearTimeout(deliveryRetry);
+                deliveryRetry = setTimeout(() => {
+                    if (generation === doc.generation && webviewPanel.visible) { updateWebview(false); }
+                }, 150);
+            };
+            void webviewPanel.webview.postMessage({
+                type: 'update', content: doc.cache.buffer, pdfGeneration: generation,
+            }).then(sent => { if (!sent) { missed(); } }, missed);
         };
 
         const docOnDidChangeListener = doc.onDidChange(() => {
@@ -121,6 +132,8 @@ export class PdfViewEditorProvider implements vscode.CustomEditorProvider<PdfDoc
         });
 
         webviewPanel.onDidDispose(() => {
+            disposed = true;
+            clearTimeout(deliveryRetry);
             docOnDidChangeListener.dispose();
             loadStateListener.dispose();
             EventBus.fire('pdfViewDisposedEvent', {uri: doc.uri, webviewPanel});
@@ -128,6 +141,10 @@ export class PdfViewEditorProvider implements vscode.CustomEditorProvider<PdfDoc
 
         // register event listeners
         webviewPanel.onDidChangeViewState((e) => {
+            if (e.webviewPanel.visible && received !== doc.generation) {
+                updateWebview();
+                updateLoadState();
+            }
             if (e.webviewPanel.active) {
                 EventBus.fire('fileWillOpenEvent', {uri: doc.uri});
             }
@@ -168,7 +185,14 @@ export class PdfViewEditorProvider implements vscode.CustomEditorProvider<PdfDoc
                     void retry
                         .then(updateLoadState, error => console.warn('Unable to retry the Overleaf PDF download.', error));
                     break;
+                case 'pdfReceived':
+                    if (e.pdfGeneration === doc.generation) {
+                        received = e.pdfGeneration;
+                        clearTimeout(deliveryRetry);
+                    }
+                    break;
                 case 'ready':
+                    received = 0;
                     const state = GlobalStateManager.getPdfViewPersist(this.context, doc.uri.toString());
                     const config = vscode.workspace.getConfiguration('overleaf-workshop.pdfViewer');
                     const colorThemes = config.get('themes', undefined);

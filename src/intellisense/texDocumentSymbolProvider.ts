@@ -26,7 +26,7 @@ function normalizeProjectPath(path: string): string {
     return stack.join('/');
 }
 
-function resolvePathFromFile(sourcePath: string, targetPath: string, ext?: string): string {
+export function resolvePathFromFile(sourcePath: string, targetPath: string, ext?: string): string {
     const cleaned = targetPath.trim().replace(/^['\"]|['\"]$/g, '');
     if (cleaned==='') {
         return '';
@@ -174,12 +174,15 @@ class ProjectStructRecord {
     async init() {
         const rootFileStruct = await this.refreshRecord( this.rootPath );
         const fileQueue: TexFileStruct[] = [ rootFileStruct ];
+        const visited = new Set([this.rootPath]);
 
         // iteratively traverse file node tree
         while (fileQueue.length > 0) {
             const fileNode = fileQueue.shift()!;
             const subFiles = fileNode.childrenPaths;
             for (const subFile of subFiles) {
+                if (visited.has(subFile)) { continue; }
+                visited.add(subFile);
                 // Get fileStruct can be failed due to file not exist
                 try {
                     const fileStruct = await this.refreshRecord(subFile);
@@ -200,7 +203,7 @@ class ProjectStructRecord {
         if (typeof source === 'string') {
             filePath = normalizeProjectPath(source);
             const uri = this.vfs.pathToUri(filePath);
-            content = new TextDecoder().decode( await this.vfs.openFile(uri) );
+            content = new TextDecoder().decode( await this.vfs.openFile(uri, 'index') );
         } else {
             filePath = normalizeProjectPath(parseUri(source.uri).pathParts.join('/'));
             content = source.getText();
@@ -229,6 +232,7 @@ class ProjectStructRecord {
         if (rootStruct === undefined) { return []; }
 
         const queue = [rootStruct];
+        const visited = new Set([rootStruct]);
         const bibFilePaths = new Set<string>();
         // iteratively traverse file node tree
         while (queue.length > 0) {
@@ -239,7 +243,10 @@ class ProjectStructRecord {
             // append children to queue
             item.childrenPaths.forEach( child => {
                 const childItem = this.fileRecordMap.get(child);
-                childItem && queue.push(childItem);
+                if (childItem && !visited.has(childItem)) {
+                    visited.add(childItem);
+                    queue.push(childItem);
+                }
             });
         }
         return [...bibFilePaths];
@@ -255,8 +262,8 @@ export class TexDocumentSymbolProvider extends IntellisenseProvider implements v
         const environmentRange = getEnvironmentFoldingRange(document);
 
         // Try get fileStruct
-        const {projectName} = parseUri(document.uri);
-        let projectRecord = this.projectRecordMap.get(projectName);
+        const {identifier} = parseUri(document.uri);
+        let projectRecord = this.projectRecordMap.get(identifier);
         const fileStruct = projectRecord?.getTexFileStruct(document);
 
         return environmentRange.concat( fileStruct ? elementsToFoldingRanges(fileStruct.texElements) : [] );
@@ -264,14 +271,14 @@ export class TexDocumentSymbolProvider extends IntellisenseProvider implements v
 
     async provideDocumentSymbols(document: vscode.TextDocument): Promise<vscode.DocumentSymbol[]> {
         const vfs = await this.vfsm.prefetch(document.uri);
-        const {projectName} = parseUri(document.uri);
+        const {identifier} = parseUri(document.uri);
 
         // init project record if not exist
-        let projectRecord = this.projectRecordMap.get(projectName);
+        let projectRecord = this.projectRecordMap.get(identifier);
         if (projectRecord === undefined) {
             projectRecord = new ProjectStructRecord(vfs);
             await projectRecord.init();
-            this.projectRecordMap.set(projectName, projectRecord);
+            this.projectRecordMap.set(identifier, projectRecord);
         }
 
         // return symbols
@@ -279,14 +286,8 @@ export class TexDocumentSymbolProvider extends IntellisenseProvider implements v
         return elementsToSymbols( fileStruct.texElements );
     }
 
-    get currentBibPathArray(): string[] {
-        // check if supported vfs
-        const uri = vscode.window.activeTextEditor?.document.uri;
-        if (uri?.scheme !== ROOT_NAME) { return []; }
-        // get bib file paths
-        const {projectName} = parseUri(uri);
-        const projectRecord = this.projectRecordMap.get(projectName);
-        return projectRecord?.getAllBibFilePaths() ?? [];
+    bibPathsFor(uri: vscode.Uri): string[] {
+        return this.projectRecordMap.get(parseUri(uri).identifier)?.getAllBibFilePaths() ?? [];
     }
 
     get triggers(): vscode.Disposable[] {
@@ -300,8 +301,9 @@ export class TexDocumentSymbolProvider extends IntellisenseProvider implements v
             vscode.languages.registerFoldingRangeProvider(latexSelector, this),
             // register file change listener
             vscode.workspace.onDidChangeTextDocument(async (e) => {
-                const {projectName} = parseUri(e.document.uri);
-                const projectRecord = this.projectRecordMap.get(projectName);
+                if (e.document.uri.scheme !== ROOT_NAME || !/\.(tex|ltx|ctx)$/i.test(e.document.uri.path)) { return; }
+                const {identifier} = parseUri(e.document.uri);
+                const projectRecord = this.projectRecordMap.get(identifier);
                 projectRecord?.refreshRecord(e.document);
             }),
         ];

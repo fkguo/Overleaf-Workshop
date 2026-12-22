@@ -662,6 +662,18 @@ export class DocumentProvenanceStore {
         });
     }
 
+    /** Explicit reload replaces a backed-up draft without claiming a sender ACK. */
+    async discardReloadedPendingWrite(recordName: string, expectedPendingWrite: JsonValue, draft: string): Promise<void> {
+        return this.enqueue(async () => {
+            const current = this.requireValidCurrent(recordName, await this.readRecord(recordName));
+            if (current.pendingWrite === undefined || current.dirtyText !== draft
+                || JSON.stringify(current.pendingWrite) !== JSON.stringify(expectedPendingWrite)) {
+                throw new Error('The old recovery record changed and was retained');
+            }
+            await this.storage.delete(recordName);
+        });
+    }
+
     async clearRecord(recordName: string): Promise<void> {
         if (!recordName.startsWith(`${RECORD_NAMESPACE}.`) || !recordName.endsWith(RECORD_SUFFIX)) {
             throw new Error('An explicit provenance record name is required');

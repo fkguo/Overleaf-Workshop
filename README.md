@@ -50,24 +50,38 @@ In a connected remote project, text changes are shared while you type; you do no
 
 Use the chat view to discuss changes with collaborators. Saving and compiling are separate from live text synchronization.
 
+### Citation completion
+
+In a remote TeX file, type `\cite{` or press `Ctrl+Space` inside the braces. Search by citation key, author, title, year, journal, DOI or arXiv identifier. Choose a result to insert its key. A comma starts another search, including in commands such as `\citep[see][p. 4]{first, }`.
+
+Suggestions use the open bibliography text, including unsaved edits. If the document outline has not identified the bibliography files yet, the extension looks for `.bib` files throughout the project. It can also read the compiled `.bbl` when no source entries are available.
+
+### Cross-reference completion
+
+Type `\eqref{` to see equations first. In an `align` environment, each suggestion previews the row containing the label. For `\ref{`, the preceding text helps rank results. For example, `Fig.~\ref{` favors figures and `Sec.~\ref{` favors sections.
+
+Search by label, formula text, caption, heading or source filename. The suggestion details show the source location when available. Selecting a result replaces just the current label, including in a comma-separated `\cref{...}` list.
+
 ### Editing with the Grok Build Agent
 
-In a trusted Grok Build (formerly Cursor) window, open a remote Overleaf text document and wait for your edits to sync.
+In a trusted Grok Build (formerly Cursor) window, open the intended Agent chat, then open a remote Overleaf text document and wait for your edits to sync.
 
 1. Select a passage, or clear the selection to share the whole file. Right-click in the editor and choose **Share Selection or File with Grok Build Agent**.
-2. In Agent chat, ask for the change. For example, “Use `overleaf_read` and `overleaf_replace` to shorten the shared paragraph. Keep the equations unchanged.” These Model Context Protocol (MCP) tools work directly in the open editor. **Edits are sent to Overleaf immediately**, as when you type.
-3. Click the sharing indicator in the status bar to stop. Sharing also ends when the document closes. Sharing another passage or file replaces the previous target.
+2. Check the draft for the file or selection and the short `Overleaf-Tools.md` note. Sharing does not send a message. The status bar shows **Waiting for MCP** until Grok Build requests the tool list, then **Sharing** with the file and, for a selection, its line range.
+3. Ask the Agent to use `overleaf_read` and `overleaf_replace` for your edit. **Edits are sent to Overleaf immediately.** A workspace path such as `/MyPaper` is virtual. Local file tools cannot open it. If the tools are missing, check that Overleaf Workshop is enabled in MCP settings, open a new Agent chat and share again.
+4. Click the sharing indicator to stop. Closing the document also ends access. The tools stay registered in the window but cannot read or edit anything until you share again. Sharing another passage or file replaces the previous target. Remove any existing attachments from the chat draft separately.
 
 The Agent must read the current text before replacing a unique passage. If the document changes in the meantime, have the Agent read it again. If a collaborator edits the selection itself, select the updated passage and share it again.
 
 ### Compilation and PDF navigation
 
-- Select a TeX tab and run **Compile Project** from its title bar or the Command Palette. It saves pending editor changes before compiling and can recompile even when nothing has changed.
+- Select a TeX tab and run **Compile Project** from its title bar or the Command Palette. In a remote workspace it saves pending changes in that Overleaf project only. If a project file cannot be saved, **Unsaved changes** appears in the status bar and the previous PDF stays visible. You can recompile even when nothing has changed.
 - Saving a `.tex` or `.bib` file normally triggers compilation in a remote project. Turn off `overleaf-workshop.compileOnSave.enabled` in Settings if you prefer manual compilation.
 - Run **View Compiled PDF** to open the preview beside the source. On project open or preview restore, the extension first looks for an existing PDF for the selected main file. If none is available and the project has no unsaved drafts, it can compile automatically. It does not save drafts just to open a preview.
 - With the preview open, selecting another independent main file containing `\documentclass` switches the PDF target. Opening a chapter file keeps the selected main file. If no main file has been selected this way, the project's configured main file is used.
 - After a successful compilation, the PDF follows the visible source location when the source still matches that build. Use **Jump to PDF** to navigate from the TeX cursor, or double-click a location in the PDF to return to the source.
 - Along the PDF's left edge, **→** jumps from the selected TeX cursor to the PDF; **←** jumps to the source corresponding to the centre of the most visible PDF page area. Select the desired TeX tab first if several source editors are visible. Drag either arrow vertically to reposition the buttons.
+- A successful build refreshes the PDF while the compile log is checked in the background. A hidden preview catches up when you return to its tab.
 - If navigation is unavailable, compile the current source again. If downloading the PDF fails, the last loaded preview is retained; use **Retry PDF download** after checking the connection.
 
 | Action | Windows / Linux | macOS |
@@ -91,6 +105,8 @@ Hover over an added or removed block in the comparison to see its participants a
 Normal collaboration updates arrive automatically. Use **Reload Remote** in a TeX tab only when you want to reload the online text manually; it does not save or compile the document.
 
 If a save is blocked, keep the editor open and choose **Save Recovery Copy...** before replacing any text. Use **Compare with Remote** or **Reload Remote**, when offered, to review the online version. Replacing a local draft requires a recovery copy and your confirmation. Cancel if you are unsure which changes to keep.
+
+If the connection drops during a save, wait for reconnection and save again in the same tab. When the remote revision confirms the previous edit and the extension can verify your later keystrokes, it sends only those later changes. If the versions diverge, **Reload Remote** compares your draft with a fresh remote copy. Save the recovery copy and confirm before replacing the draft. You can then continue editing in the same tab.
 
 After a reload, the editor may still show an unsaved indicator. If recovery cannot proceed, keep your local copy and resolve the connection or reported problem before trying again.
 

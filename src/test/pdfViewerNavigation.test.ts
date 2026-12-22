@@ -127,6 +127,15 @@ describe('PDF edge navigation dragging', () => {
 });
 
 describe('PDF webview double-click navigation', () => {
+    it('acknowledges the current PDF and its redelivery but never a stale generation', async () => {
+        const viewer = await createPdfViewerHarness();
+        await viewer.load(3);
+        await viewer.load(3);
+        await viewer.load(2);
+        assert.deepEqual(viewer.messages.filter(m => m.type === 'pdfReceived').map(m => m.pdfGeneration), [3, 3]);
+        assert.deepEqual(viewer.errors, []);
+    });
+
     it('sends a generation-bound forward request without saving, refreshing or compiling', async () => {
         const viewer = await createPdfViewerHarness();
         await viewer.load(3);
