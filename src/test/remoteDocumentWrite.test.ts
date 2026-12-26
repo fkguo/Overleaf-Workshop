@@ -130,6 +130,7 @@ const vscodeStub = {
         }),
     },
     window: {
+        tabGroups: {onDidChangeTabs: () => new DisposableStub()},
         activeTextEditor: undefined as any,
         showErrorMessage: async (..._args: any[]): Promise<any> => undefined,
         showWarningMessage: async (..._args: any[]): Promise<any> => undefined,
@@ -1711,6 +1712,12 @@ describe('History OT VFS join gate', () => {
                     return JSON.parse((await replies.next()).value).result;
                 };
                 assert.equal((await request('tools/list')).tools.length, 2);
+                for (const args of [null, [], {file: false}, {path: 'a.tex'}, {file: 'a.tex', extra: 1},
+                    {pick: false}, {pick: 'true'}, {file: 'a.tex', pick: true}]) {
+                    client.write(JSON.stringify({jsonrpc: '2.0', id: 2, method: 'tools/call',
+                        params: {name: 'overleaf_read', arguments: args}}) + '\n');
+                    assert.equal(JSON.parse((await replies.next()).value).error.code, -32602);
+                }
                 const read = await request('tools/call', {name: 'overleaf_read'});
                 assert.ok(read.isError);
                 assert.match(read.content[0].text, /No Overleaf text/);
@@ -1731,6 +1738,153 @@ describe('History OT VFS join gate', () => {
         }
         await tick();
         assert.equal(removed, 'overleaf-workshop');
+    });
+
+    describe('Agent file requests', () => {
+        const workspace = vscodeStub.workspace as any;
+        const originalShow = vscodeStub.window.showTextDocument;
+        const originalWarning = vscodeStub.window.showWarningMessage;
+        const root = makeUri('/Project/');
+        let original: any;
+        let requests: string[];
+        let opened: string[];
+        let allow: boolean;
+        let files: InstanceType<typeof agentModule.AgentFileAccess>;
+        beforeEach(() => {
+            original = {...workspace};
+            requests = [];
+            opened = [];
+            allow = true;
+            workspace.isTrusted = true;
+            workspace.workspaceFolders = [{uri: root}];
+            workspace.openTextDocument = async (uri: TestUri) => {
+                opened.push(uri.path);
+                return new TestTextDocument(uri, uri.path);
+            };
+            vscodeStub.window.showWarningMessage = async (_message, options, button) => {
+                assert.equal(options.modal, true);
+                requests.push(options.detail);
+                return allow ? button : undefined;
+            };
+            const basis = {};
+            files = new agentModule.AgentFileAccess({prefetch: async () => ({
+                init: async () => {},
+                walk: (filter: (entity: object) => boolean) =>
+                    ['/chapters/main.tex', '/appendix/main.tex', '/refs.bib', '/figure.pdf', '/../bad.tex']
+                        .filter(path => filter({_type: path.endsWith('.pdf') ? 'file' : 'doc'})).map(path => ({path})),
+                _resolveUri: async (uri: TestUri) => ({fileType: uri.path.endsWith('.tex') ? 'doc' : 'file'}),
+                agentEditBasis: () => basis,
+            } as any)});
+        });
+        afterEach(() => {
+            delete (vscodeStub.window as any).showQuickPick;
+            vscodeStub.window.showWarningMessage = originalWarning;
+            for (const key of Object.keys(workspace)) {
+                if (!(key in original)) { delete workspace[key]; }
+            }
+            Object.assign(workspace, original);
+        });
+
+        it('searches Agent files locally, disambiguates folders and opens only the approved document', async () => {
+            (vscodeStub.window as any).showQuickPick = async (items: any[], options: any) => {
+                assert.ok(options.matchOnDescription);
+                assert.match(options.title, /Project/);
+                assert.deepEqual(items.map(i => [i.label, i.description]), [
+                    ['main.tex', 'appendix/main.tex'], ['main.tex', 'chapters/main.tex'], ['refs.bib', undefined],
+                ]);
+                return items[1];
+            };
+            const selected = await files.pickAndRead();
+            assert.equal(selected.file, 'chapters/main.tex');
+            assert.equal(selected.text, '/Project/chapters/main.tex');
+            assert.equal((await files.pickForChat())?.getText(), selected.text);
+            assert.equal(files.forRevision(selected.revision).document.getText(), selected.text);
+            assert.deepEqual(opened, ['/Project/chapters/main.tex']);
+            assert.equal(requests.length, 1);
+        });
+
+        it('does not grant Agent access on picker cancellation, refusal or workspace changes', async () => {
+            const window = vscodeStub.window as any;
+            window.showQuickPick = async () => undefined;
+            assert.equal(await files.pickForChat(), undefined);
+            await assert.rejects(files.pickAndRead(), /cancelled/);
+            assert.equal(requests.length, 0);
+            window.showQuickPick = async (items: any[]) => items[0];
+            allow = false;
+            await assert.rejects(files.pickAndRead(), /denied/);
+            allow = true;
+            window.showQuickPick = async (items: any[]) => {
+                workspace.workspaceFolders = [{uri: makeUri('/Another')}];
+                return items[0];
+            };
+            await assert.rejects(files.pickAndRead(), /cancelled/);
+            assert.equal(requests.length, 1);
+            assert.deepEqual(opened, []);
+            assert.deepEqual(files.labels, []);
+        });
+
+        it('rejects ambiguous roots and non-relative paths before showing a prompt', async () => {
+            for (const name of ['', '.', '..', '/a.tex', 'a//b.tex', 'a/../b.tex', 'a\\b.tex', 'a%2fb.tex',
+                'file:a', 'a?user=x', 'a#b', 'a\nb.tex', 'a\u202eb.tex', 'a/ b.tex']) {
+                await assert.rejects(files.read(name), /relative/);
+            }
+            for (const roots of [[], [root, root], [makeUri('/Project/sub')], [makeUri('/tmp', 'file')]]) {
+                workspace.workspaceFolders = roots.map(uri => ({uri}));
+                await assert.rejects(files.read('a.tex'), /trusted/);
+            }
+            workspace.workspaceFolders = [{uri: root}];
+            workspace.isTrusted = false;
+            await assert.rejects(files.read('a.tex'), /trusted/);
+            assert.deepEqual(requests, []);
+            assert.deepEqual(opened, []);
+        });
+
+        it('requires consent before opening, rejects non-documents and cancels pending access on stop', async () => {
+            allow = false;
+            await assert.rejects(files.read('正文/a b.tex'), /denied/);
+            assert.match(requests[0], /Server: server\nProject: Project\nFile: 正文\/a b.tex\n/);
+            assert.doesNotMatch(requests[0], /user-1|project-1/);
+            allow = true;
+            await assert.rejects(files.read('figure.pdf'), /No editable/);
+            const pending = files.read('a.tex');
+            await assert.rejects(files.read('b.tex'), /Wait/);
+            files.clear();
+            await assert.rejects(pending, /cancelled/);
+            assert.deepEqual(opened, []);
+            assert.deepEqual(files.labels, []);
+        });
+
+        it('cancels pending Agent access on close even when the host retains the document', async () => {
+            vscodeStub.window.showTextDocument = async document => { files.close(document.uri); };
+            try {
+                await assert.rejects(files.read('a.tex'), /cancelled/);
+                assert.deepEqual(files.labels, []);
+            } finally {
+                vscodeStub.window.showTextDocument = originalShow;
+            }
+        });
+
+        it('binds each revision to its approved path and revokes access on close or project change', async () => {
+            const a = await files.read('one/a.tex');
+            const b = await files.read('two/a.tex');
+            assert.equal(a.text, '/Project/one/a.tex');
+            assert.equal(b.text, '/Project/two/a.tex');
+            assert.equal(files.forRevision(a.revision).document.getText(), a.text);
+            const again = await files.read('one/a.tex');
+            assert.throws(() => files.forRevision(a.revision), /Stale/);
+            assert.equal(requests.length, 2);
+            assert.equal(opened.length, 2);
+            files.close(makeUri('/Project/one/a.tex') as any);
+            assert.throws(() => files.forRevision(again.revision), /Stale/);
+            assert.equal(files.forRevision(b.revision).document.getText(), b.text);
+            await files.read('one/a.tex');
+            assert.equal(requests.length, 3);
+            workspace.workspaceFolders = [{uri: root.with({query: 'user=user-2&project=project-1'})}];
+            assert.throws(() => files.forRevision(b.revision), /no longer/);
+            await assert.rejects(files.read('two/a.tex'), /no longer/);
+            files.clear();
+            assert.throws(() => files.forRevision(b.revision), /No Overleaf/);
+        });
     });
 
     it('adds only the selected text or the exact remote file to the current Agent draft', async () => {
@@ -3865,6 +4019,50 @@ describe('remote document exact-base write gate', () => {
             assert.equal(harness.getRemoteText(), 'abc');
             assert.equal(await harness.vfs.flushEditorChangesForPresence(harness.document), true);
             closeHarnessDocument(harness);
+        });
+    }
+
+    for (const refused of [true, false]) {
+        it('retries a collaborator edit raced by local typing only on explicit refusal: ' + refused, async () => {
+            const harness = makeHarness({remoteText: 'abc'});
+            harness.doc.providerMtime = 1000;
+            harness.doc.providerSize = 3;
+            const bufferId = await confirmBase(harness, 'abc');
+            harness.document.setDirtyText('abcL');
+            observeDirtyChange(harness);
+            const apply = vscodeStub.workspace.applyEdit;
+            let calls = 0;
+            try {
+                vscodeStub.workspace.applyEdit = async (edit: WorkspaceEditStub) => {
+                    if (++calls > 1) { return applyFirstWorkspaceReplacement(harness, edit); }
+                    harness.document.setDirtyText('abcLβ');
+                    observeDirtyChange(harness);
+                    return !refused;
+                };
+                harness.setRemoteText('Rabc');
+                harness.setRemoteVersion(8);
+                await harness.vfs.applyDocumentUpdate(
+                    {doc: 'doc-1', v: 7, op: [{p: 0, i: 'R'}], meta: {source: 'other'}},
+                    {publicId: 'public-1', generation: 1},
+                );
+                if (!refused) {
+                    assert.equal(calls, 1);
+                    assert.equal(harness.vfs.activeEditorBases.get(bufferId).causality.valid, false);
+                    await assert.rejects(write(harness, 'abcLβ'));
+                    assert.equal(harness.submissions.length, 0);
+                    return;
+                }
+                assert.equal(calls, 2);
+                assert.equal(harness.document.getText(), 'RabcLβ');
+                assert.equal((await harness.vfs.resolve(harness.uri)).mtime, 1000);
+                await write(harness, 'RabcLβ');
+                assert.equal(harness.getRemoteText(), 'RabcLβ');
+                assert.equal(harness.submissions.length, 1);
+                assert.equal(harness.submissions[0].update.v, 8);
+            } finally {
+                vscodeStub.workspace.applyEdit = apply;
+                closeHarnessDocument(harness);
+            }
         });
     }
 

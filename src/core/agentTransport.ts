@@ -12,13 +12,20 @@ export interface CursorMcp {
     unregisterServer(name: string): void | PromiseLike<void>;
 }
 
-const instructions = 'Overleaf is a virtual workspace. For the shared document, use overleaf_read and overleaf_replace instead of local paths, shell or file tools. Only the explicitly shared selection or file is accessible.';
+const instructions = 'Overleaf is a virtual workspace. Use overleaf_read and overleaf_replace instead of local paths, shell or file tools. Pass the exact project-relative file named by the user to overleaf_read. Use pick=true if the user wants to choose a file interactively. Use {} for a right-click share. Never guess paths or retry denied requests.';
 
 const tools = [
     {
         name: 'overleaf_read',
-        description: 'Read the Overleaf selection or file explicitly shared in this window. Use this instead of shell or disk access.',
-        inputSchema: {type: 'object', properties: {}, additionalProperties: false},
+        description: 'Read a remote Overleaf text file by project-relative path, with user approval. Use pick=true to let the user choose a file. Use {} for a right-click share. Never use local file tools.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                pick: {type: 'boolean', enum: [true], description: 'Open the project file picker for the user. Never combine with file.'},
+                file: {type: 'string', minLength: 1, description: 'Exact user-supplied path, e.g. main.tex or sections/intro.tex. No project prefix.'},
+            },
+            additionalProperties: false,
+        },
         annotations: {readOnlyHint: true},
     },
     {
@@ -38,7 +45,7 @@ const tools = [
 ];
 
 export interface AgentTools {
-    read(): object;
+    read(file?: string, pick?: boolean): object | Promise<object>;
     replace(revision: string, oldText: string, newText: string): Promise<string>;
 }
 
@@ -66,11 +73,15 @@ async function handleRequest(line: string, target: AgentTools) {
             const args = params?.arguments;
             try {
                 let text: string;
-                if (params?.name === 'overleaf_read') {
-                    text = JSON.stringify(target.read());
+                if (params?.name === 'overleaf_read' && (args === undefined ||
+                    (args && typeof args === 'object' && !Array.isArray(args)
+                        && Object.keys(args).length <= 1
+                        && Object.keys(args).every(key => (key === 'file' && typeof args.file === 'string')
+                            || (key === 'pick' && args.pick === true))))) {
+                    text = JSON.stringify(await target.read(args?.file, args?.pick));
                 } else if (params?.name === 'overleaf_replace'
                     && typeof args?.revision === 'string' && typeof args.oldText === 'string'
-                    && typeof args.newText === 'string') {
+                    && typeof args.newText === 'string' && Object.keys(args).length === 3) {
                     text = await target.replace(args.revision, args.oldText, args.newText);
                 } else {
                     return {id, error: {code: -32602, message: 'Invalid tool or arguments'}};

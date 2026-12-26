@@ -227,6 +227,8 @@ type PendingDocumentUpdate = {
     socketGeneration: number,
     submissionToken: string,
     confirmationVersion?: number,
+    /** Only the matching ShareJS sender event can prove this live transition. */
+    appliedConfirmation?: {epoch: string, version: number},
     historyIntent?: import('./historyOtSession').HistoryOtWriteIntent,
     /** Exact original editor/protocol identity; never serialized into the wire envelope. */
     identity?: DocumentProvenanceIdentity,
@@ -358,6 +360,8 @@ type PendingRemoteEditorTransaction = {
     active: EditorDocumentBase,
     transaction: RemoteEditorTransaction,
     targetVersion: number,
+    // Provisional until the host explicitly refuses the versioned WorkspaceEdit.
+    interveningInput?: RealtimeEditorBridgeState,
     consumed: boolean,
 };
 
@@ -2012,6 +2016,21 @@ export class VirtualFileSystem extends vscode.Disposable {
                     || pendingRemote.active !== active
                     || sender?.generation !== next.socketGeneration) {
                     next = {...next, valid: false};
+                }
+                if (!next.valid && active.causality.valid && pendingRemote.document === document
+                    && pendingRemote.active === active && sender?.generation === active.causality.socketGeneration
+                    && changes.length > 0 && document.getText() !== pendingRemote.transaction.nextEditorContent) {
+                    // A keystroke may reach us before the host reports that the
+                    // versioned remote edit was refused. Never send this candidate
+                    // as local input until that refusal has been observed.
+                    const candidate = recordLocalEditorChange(
+                        pendingRemote.interveningInput ?? active.causality, document.version, changes, document.getText(),
+                    );
+                    if (candidate.valid) {
+                        pendingRemote.interveningInput = candidate;
+                        this.observeTextDocument(document);
+                        return;
+                    }
                 }
                 if (next.valid) { next.remoteVersion = pendingRemote.targetVersion; }
                 active.causality = next;
@@ -3917,6 +3936,12 @@ export class VirtualFileSystem extends vscode.Disposable {
                 && history.editorContent === buffer.document.getText()
                 ? active.providerStat : undefined;
         }
+        const staged = this.remoteEditorTransactionMap().get(buffer.bufferId);
+        if (staged?.active === active && staged.document === buffer.document && active.causality.valid
+            && staged.interveningInput?.documentVersion === buffer.document.version
+            && staged.interveningInput.editorContent === buffer.document.getText()) {
+            return active.providerStat;
+        }
         const local = active.causality.valid ? active.causality : active.disconnectedTail;
         return active.identity.otType === 'sharejs-text-ot'
             && local?.valid
@@ -3954,8 +3979,11 @@ export class VirtualFileSystem extends vscode.Disposable {
     }
 
     private touchDocumentProviderStat(doc: DocumentEntity, content: string) {
-        const previous = doc.providerMtime ?? 0;
-        doc.providerMtime = Math.max(Date.now(), previous + 1);
+        // A cold stat may precede the first join. Completing that same
+        // revision's metadata must not look like a concurrent write.
+        if (doc.providerMtime === undefined || doc.providerSize !== undefined) {
+            doc.providerMtime = Math.max(Date.now(), (doc.providerMtime ?? 0) + 1);
+        }
         doc.providerSize = Buffer.byteLength(content, 'utf8');
     }
 
@@ -4802,6 +4830,29 @@ export class VirtualFileSystem extends vscode.Disposable {
         };
     }
 
+    /** The local sender ACK has already advanced the editor and the same OT
+     * ledger. Its durable pending marker can outlive that transition. */
+    private hasAppliedShareJsConfirmation(
+        pending: PendingDocumentUpdate, active: EditorDocumentBase, version: number, content: string,
+    ): boolean {
+        const ledger = this.remoteDocumentCausality.get(pending.docId);
+        const sender = this.currentSenderWitness();
+        const local = active.causality;
+        return pending.otType !== 'history-ot' && active.identity.otType === 'sharejs-text-ot'
+            && active.bufferId === pending.bufferId && active.identity.docId === pending.docId
+            && sender?.generation === pending.socketGeneration && pending.submittedPublicIds.includes(sender.publicId)
+            && isNonnegativeSafeInteger(pending.confirmationVersion)
+            && pending.confirmationVersion >= pending.update.v && pending.confirmationVersion < version
+            && ledger?.valid === true && ledger.socketGeneration === sender.generation
+            && pending.appliedConfirmation?.epoch === ledger.epoch
+            && pending.appliedConfirmation.version === pending.confirmationVersion
+            && ledger.updates.has(pending.confirmationVersion)
+            && ledger.headVersion === version && ledger.headContent === content
+            && local.valid && local.remoteEpoch === ledger.epoch && local.socketGeneration === sender.generation
+            && local.remoteVersion === version && local.remoteContent === content
+            && local.inflightToken === undefined && local.inflightWire === undefined && local.inflightView === undefined;
+    }
+
     private prepareLiveRemoteEditorUpdate(
         docId: string,
         remoteVersion: number,
@@ -4872,14 +4923,13 @@ export class VirtualFileSystem extends vscode.Disposable {
                 cleanRefresh: pendingCleanRefresh,
             };
         }
-        const submissionMatches = pendingSubmission ?
-            active.causality.inflightToken === pendingSubmission.submissionToken
-                && active.causality.inflightWire !== undefined
-                && this.sameTextOperations(
-                    active.causality.inflightWire,
-                    pendingSubmission.update.op ?? [],
-                ) : active.causality.inflightWire === undefined
-                && active.causality.inflightToken === undefined;
+        const submissionMatches = !pendingSubmission
+            ? active.causality.inflightWire === undefined && active.causality.inflightToken === undefined
+            : pendingSubmission.confirmationVersion !== undefined
+                ? this.hasAppliedShareJsConfirmation(pendingSubmission, active, remoteVersion, remoteContent)
+                : active.causality.inflightToken === pendingSubmission.submissionToken
+                    && active.causality.inflightWire !== undefined
+                    && this.sameTextOperations(active.causality.inflightWire, pendingSubmission.update.op ?? []);
         if (!sender
             || this.remoteEditorTransactionMap().has(bufferId)
             || !submissionMatches
@@ -4982,6 +5032,7 @@ export class VirtualFileSystem extends vscode.Disposable {
 
     private async applyPreparedRemoteEditorUpdate(
         prepared: PreparedLiveRemoteEditorUpdate,
+        retries = 2,
     ): Promise<boolean> {
         const {active, bufferId, document, transaction} = prepared;
         if (!transaction.expectedChange) {
@@ -5017,7 +5068,7 @@ export class VirtualFileSystem extends vscode.Disposable {
             ),
             change.text,
         );
-        let applied = false;
+        let applied: boolean | undefined;
         try {
             applied = await vscode.workspace.applyEdit(edit);
         } catch (error) {
@@ -5025,8 +5076,25 @@ export class VirtualFileSystem extends vscode.Disposable {
         }
         if (this.remoteEditorTransactionMap().get(bufferId) === pending) {
             this.remoteEditorTransactionMap().delete(bufferId);
+            const input = pending.interveningInput;
+            if (applied === false && retries > 0 && input && active.causality.valid
+                && input.documentVersion === document.version && input.editorContent === document.getText()
+                && this.bufferMatchesIncarnation(buffer) && this.activeEditorBases.get(bufferId) === active
+                && this.currentSenderWitness()?.generation === transaction.socketGeneration
+                && this.documentMatchesAuthority(this.currentDocument(buffer.docId),
+                    pending.targetVersion, transaction.nextRemoteContent)) {
+                // No part of the refused text edit was applied. Transform the
+                // original remote operations through the observed keystrokes.
+                const rebased = prepareRemoteEditorTransaction(
+                    input, randomUUID(), transaction.baseRemoteVersion, transaction.remoteOperations,
+                );
+                if (rebased.nextRemoteContent === transaction.nextRemoteContent && rebased.expectedChange) {
+                    active.causality = input;
+                    return this.applyPreparedRemoteEditorUpdate({...prepared, transaction: rebased}, retries - 1);
+                }
+            }
         }
-        const committed = applied
+        const committed = applied === true
             && pending.consumed
             && active.causality.valid
             && active.causality.remoteVersion === pending.targetVersion
@@ -5282,6 +5350,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                             ledger.valid = false;
                         } else {
                             ledger.updates.set(beforeVersion, inflightView!);
+                            pending.appliedConfirmation = {epoch: ledger.epoch, version: beforeVersion};
                             ledger.headVersion = beforeVersion + 1;
                             ledger.headContent = next.remoteContent;
                         }
@@ -6101,6 +6170,12 @@ export class VirtualFileSystem extends vscode.Disposable {
                 if (stat) {
                     file.mtime = stat.mtime;
                     file.size = stat.size;
+                } else if (fileType === 'doc') {
+                    // The host may retain this mtime and the unknown size (0)
+                    // as its save baseline. Reserve one timestamp without
+                    // subscribing to every file the Explorer inspects.
+                    document.providerMtime ??= file.mtime;
+                    file.mtime = document.providerMtime;
                 }
                 return file;
             }
@@ -6993,6 +7068,49 @@ export class VirtualFileSystem extends vscode.Disposable {
         return {...this.installDocumentUpdateBarrier(pending.docId), invalidReason: batch.invalidReason};
     }
 
+    /** Keep the live subscription when the sender ACK and all following
+     * revisions were applied in order. A rejoin here would swallow concurrent
+     * collaborator edits into a snapshot without delivering them to the editor. */
+    private async reconcileLiveShareJsConfirmation(
+        pending: PendingDocumentUpdate, doc: DocumentEntity, witness: EditorBufferWitness,
+    ): Promise<boolean> {
+        if (!pending.appliedConfirmation) { return false; }
+        const barrier = this.installDocumentUpdateBarrier(doc._id);
+        try {
+            await barrier.beforeBarrier;
+            const buffer = this.editorBuffers.get(pending.bufferId);
+            const active = this.activeEditorBases.get(pending.bufferId);
+            const version = doc.version;
+            const content = doc.remoteCache;
+            if (!buffer || !active || buffer.document !== witness.document || !this.bufferMatchesIncarnation(buffer)
+                || this.pendingDocumentUpdates.get(pending.bufferId) !== pending
+                || this.documentJoinTasks.has(doc._id) || doc.otType !== 'sharejs-text-ot'
+                || !isNonnegativeSafeInteger(version) || content === undefined
+                || !this.documentMatchesAuthority(doc, version, content)
+                || !this.hasAppliedShareJsConfirmation(pending, active, version, content)
+                || active.causality.documentVersion !== buffer.document.version
+                || active.causality.editorContent !== buffer.document.getText()) {
+                return false;
+            }
+            // Hold only incoming OT delivery while the durable base is replaced.
+            // Local typing is still recorded and revalidated by reconciliation.
+            const result = await this.reconcileConfirmedPending(pending, {doc, content}, witness);
+            if (result.submissionWitnessStillMatches && !result.currentMatchesAuthoritative) {
+                throw new Error('The confirmed live update no longer matches the editor');
+            }
+            const ledger = this.remoteDocumentCausality.get(doc._id);
+            if (ledger?.valid && ledger.epoch === active.causality.remoteEpoch && ledger.headVersion === version) {
+                // The confirmed base supersedes the older operation history.
+                ledger.anchorVersion = version;
+                ledger.updates.clear();
+                doc.lastVersion = pending.update.v;
+            }
+            return true;
+        } finally {
+            barrier.release();
+        }
+    }
+
     private async reconcileConfirmedPending(
         pending: PendingDocumentUpdate,
         authoritative: {doc: DocumentEntity, content: string},
@@ -7025,7 +7143,7 @@ export class VirtualFileSystem extends vscode.Disposable {
         const reconciliationDirtyText = sameBufferIncarnation
             ? live!.document.getText() : authoritative.content;
         const previousActive = this.activeEditorBases.get(pending.bufferId);
-        // The sender ACK plus this fresh join establishes the next durable
+        // The sender ACK and verified remote head establish the next durable
         // remote base. Local input may continue while that base is being
         // persisted, so the editor bridge must be sampled again afterwards.
         const baseVersion = authoritativeVersion;
@@ -9619,6 +9737,11 @@ export class VirtualFileSystem extends vscode.Disposable {
                     );
                 }
                 throw error;
+            }
+
+            if (liveBufferId !== undefined && await this.reconcileLiveShareJsConfirmation(pending, doc, witness)) {
+                this.notify([{type: vscode.FileChangeType.Changed, uri}]);
+                return;
             }
 
             let authoritative: {doc: DocumentEntity, content: string};

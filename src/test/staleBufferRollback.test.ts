@@ -1042,6 +1042,10 @@ describe('stale-buffer rollback safety', () => {
             projectId: PROJECT_A,
         });
 
+        const initial = await harness.provider.stat(harness.uri);
+        assert.equal(server.joinDocCallCount, 0, 'stat must not subscribe to unopened documents');
+        await new Promise(resolve => setTimeout(resolve, 10));
+        assert.equal((await harness.provider.stat(harness.uri)).mtime, initial.mtime);
         assert.equal(
             new TextDecoder().decode(await harness.provider.readFile(harness.uri)),
             base,
@@ -1049,13 +1053,21 @@ describe('stale-buffer rollback safety', () => {
         const editor = new SimulatedDirtyEditor(harness.uri, base);
         editor.openClean(harness.events);
         editor.editThroughEvents(desired, harness.events);
+        const beforeSave = await harness.provider.stat(harness.uri);
+        assert.equal(beforeSave.mtime, initial.mtime, 'learning the initial size is not a new document revision');
+        assert.equal(beforeSave.size, Buffer.byteLength(base));
         const result = await editor.saveThroughProvider(harness.provider, harness.events);
 
         assert.equal(result.saved, true, String(result.error));
         assert.equal(editor.dirty, false);
-        assert.equal(server.joinDocCallCount, 2, 'one initial join plus post-commit reconciliation');
+        assert.equal(server.joinDocCallCount, 1, 'a proven live ACK must keep the original subscription');
+        assert.equal(harness.vfs.pendingDocumentUpdates.size, 0);
+        assert.equal(server.senderConfirmationCount, 1);
         assert.equal(server.capturedUpdates.length, 1);
         assert.equal(server.text(PROJECT_A), desired);
+        const saved = await harness.provider.stat(harness.uri);
+        assert.ok(saved.mtime > initial.mtime);
+        assert.equal(saved.size, Buffer.byteLength(desired));
         harness.dispose();
     });
 
@@ -1183,6 +1195,65 @@ describe('stale-buffer rollback safety', () => {
         assert.equal(server.text(PROJECT_A), desired);
         harness.dispose();
     });
+
+    for (const phase of ['after ACK', 'during persistence']) {
+        it('retains concurrent typing and consecutive collaborator edits ' + phase, async () => {
+            const server = new DeterministicRealtimeServer();
+            addProject(server, 'abc', PROJECT_A, 'Concurrent save', 5);
+            const harness = await createEventWiredProviderProject({
+                server, storage: new HarnessStorage(), windowId: 'concurrent-save', projectId: PROJECT_A,
+            });
+            try {
+                await harness.provider.readFile(harness.uri);
+                const editor = new SimulatedDirtyEditor(harness.uri, 'abc');
+                editor.openClean(harness.events);
+                const initialStat = await harness.provider.stat(harness.uri);
+                const vfs = harness.vfs;
+                const inject = () => {
+                    assert.equal(server.text(PROJECT_A), 'abcL');
+                    editor.replaceRangeThroughEvents(4, 0, 'β', harness.events);
+                    server.collaboratorUpdate(PROJECT_A, [{p: 0, i: 'R'}]);
+                    server.collaboratorUpdate(PROJECT_A, [{p: 1, i: '中'}]);
+                };
+                if (phase === 'after ACK') {
+                    const apply = harness.socket.applyOtUpdate.bind(harness.socket);
+                    harness.socket.applyOtUpdate = async (...args: Parameters<typeof apply>) => {
+                        harness.socket.applyOtUpdate = apply;
+                        await apply(...args);
+                        // The test server applies a queued operation on the next turn.
+                        await new Promise<void>(resolve => setImmediate(resolve));
+                        inject();
+                    };
+                } else {
+                    const store = vfs.provenanceStore;
+                    const reconcile = store.reconcilePendingWrite.bind(store);
+                    store.reconcilePendingWrite = async (...args: unknown[]) => {
+                        store.reconcilePendingWrite = reconcile;
+                        inject();
+                        return reconcile(...args);
+                    };
+                }
+                editor.editThroughEvents('abcL', harness.events);
+                await vfs.flushLiveEditorSubmission(vfs.editorBufferIds.get(editor.document));
+                await vfs.documentRemoteUpdateQueues.get('same-doc-id');
+                const stat = await harness.provider.stat(harness.uri);
+                assert.equal(stat.mtime, initialStat.mtime);
+                assert.equal(stat.size, initialStat.size);
+                assert.equal(editor.text, 'R中abcLβ');
+                const saved = await editor.saveThroughProvider(harness.provider, harness.events);
+                assert.equal(saved.saved, true, String(saved.error));
+                assert.equal(server.text(PROJECT_A), 'R中abcLβ');
+                assert.equal(server.capturedUpdates.length, 2);
+                assert.equal(server.capturedUpdates[1].update.v, 8);
+                assert.deepEqual(server.capturedUpdates[1].update.op, [{p: 6, i: 'β'}]);
+                assert.equal(server.joinDocCallCount, 1);
+                assert.equal(vfs.pendingDocumentUpdates.size, 0);
+                assert.equal(editor.dirty, false);
+            } finally {
+                harness.dispose();
+            }
+        });
+    }
 
     it('retries a stale live snapshot after collaborator rebase without blocking Cmd+S', async () => {
         const base = 'abc';

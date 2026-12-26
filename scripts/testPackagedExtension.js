@@ -8,21 +8,38 @@ const { createRequire } = require('node:module');
 const { spawn } = require('node:child_process');
 const { createInterface } = require('node:readline');
 
+// Run only in the isolated extension test window. The picker has one result.
+async function acceptFixturePick(vscode, pending) {
+    let timeout;
+    const accept = setInterval(() => {
+        void vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
+    }, 250);
+    try {
+        return await Promise.race([pending, new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error('Overleaf picker timed out')), 5000);
+        })]);
+    } finally {
+        clearInterval(accept);
+        clearTimeout(timeout);
+    }
+}
+
 // Only the server is simulated. Use the packaged provider, real host text
 // model, file change delivery, WorkspaceEdit, save and OT reconciliation.
-async function checkCollaboration(vscode, packagedRequire, history, bridge) {
+async function checkCollaboration(vscode, packagedRequire, history, bridge, firstSave) {
     const { GlobalStateManager } = packagedRequire('./out/utils/globalStateManager');
     const { AgentEditor } = packagedRequire('./out/core/agentEditing');
     const ot = packagedRequire('./out/core/historyOt');
     const {applyTextOperations} = packagedRequire('./out/core/documentUpdate');
-    const project = history ? 'history' : 'sharejs';
+    const project = (history ? 'history' : 'sharejs') + (firstSave ? '-' + firstSave : '');
     const uri = vscode.Uri.from({
         scheme: 'overleaf-workshop', authority: 'test.invalid',
         path: '/Example-' + project + '/test.txt', query: 'user=test-user&project=' + project,
     });
     const doc = {_id: 'test-doc', name: 'test.txt', _type: 'doc'};
     const sender = {publicId: 'test-sender', generation: 1};
-    let snapshot = {content: 'one two three'};
+    const paste = firstSave === 'paste';
+    let snapshot = {content: paste ? '  中文\ntarget\nlast' : 'one two three'};
     let version = 1;
     let submissions = 0;
     let handlers;
@@ -35,7 +52,7 @@ async function checkCollaboration(vscode, packagedRequire, history, bridge) {
         updateEventHandlers(value) { handlers = value; },
         joinDoc: async () => history
             ? {otType: 'history-ot', snapshot, version, updates: [], ranges: {}}
-            : {otType: 'sharejs-text-ot', docLines: [snapshot.content], version, updates: [], ranges: {}},
+            : {otType: 'sharejs-text-ot', docLines: snapshot.content.split('\n'), version, updates: [], ranges: {}},
         async applyOtUpdate(id, update, witness) {
             assert.equal(id, doc._id);
             assert.equal(update.v, version);
@@ -55,14 +72,61 @@ async function checkCollaboration(vscode, packagedRequire, history, bridge) {
     };
     const {initSocketIOAPI, getAuthenticatedUserId} = GlobalStateManager;
     try {
-        GlobalStateManager.initSocketIOAPI = () =>
-            ({socket, api: {}, serverUrl: 'https://test.invalid', userId: 'test-user'});
+        // A host may stat a previous fixture's tab after its VFS is gone.
+        // Never let another project replace this socket's event handlers.
+        GlobalStateManager.initSocketIOAPI = (_context, server, id) =>
+            server === uri.authority && id === project
+                ? {socket, api: {}, serverUrl: 'https://test.invalid', userId: 'test-user'}
+                : undefined;
         GlobalStateManager.getAuthenticatedUserId = () => 'test-user';
         vfs = await vscode.commands.executeCommand('remoteFileSystem.prefetch', uri);
         vfs.root = {_id: project, members: [], settings: {learnedWords: []}, spellCheckLanguage: '', owner: {_id: 'test-user'},
             rootFolder: [{_id: 'root', docs: [doc], folders: [], fileRefs: []}]};
         vfs.ensureChangesUsers = vfs.ensureCommentThreads = async () => undefined;
         handlers.onProjectJoined(socket.projectSession);
+        if (firstSave) {
+            // The host can stat a cold document before readFile has joined it.
+            // No collaborator changes it between open and the first save.
+            const join = socket.joinDoc;
+            socket.joinDoc = async () => {
+                await new Promise(resolve => setTimeout(resolve, 100));
+                return join();
+            };
+            const document = await vscode.workspace.openTextDocument(uri);
+            const editor = await vscode.window.showTextDocument(document);
+            if (paste) {
+                // Exercise the real text model without changing the system clipboard.
+                const {copyLineAsText} = packagedRequire('./out/extension');
+                let text;
+                editor.selection = new vscode.Selection(0, 2, 0, 2);
+                await copyLineAsText(editor, {writeText(value) { text = value; }});
+                assert.equal(text, '  中文');
+                editor.selection = new vscode.Selection(1, 3, 1, 3);
+                await vscode.commands.executeCommand('paste', {text, pasteOnNewLine: false, multicursorText: null, mode: null});
+                assert.equal(document.getText(), '  中文\ntar  中文get\nlast');
+            } else {
+                assert.equal(document.getText(), 'one two three');
+                assert.ok(await editor.edit(edit => edit.insert(document.positionAt(3), ' 初')));
+            }
+            if (firstSave === 'after-ack') {
+                const until = Date.now() + 5000;
+                while ((!submissions || vfs.documentWrites.size) && Date.now() < until) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                }
+                assert.equal(submissions, 1);
+            }
+            assert.equal(await document.save(), true, 'first save on cold open: ' + project);
+            assert.equal(document.isDirty, false);
+            assert.equal(snapshot.content, paste ? '  中文\ntar  中文get\nlast' : 'one 初 two three');
+            assert.equal(snapshot.content, document.getText());
+            assert.equal(submissions, 1);
+            const tab = vscode.window.tabGroups.all.flatMap(group => group.tabs)
+                .find(tab => tab.input?.uri?.toString() === uri.toString());
+            assert.ok(tab);
+            assert.ok(await vscode.window.tabGroups.close(tab));
+            console.log('PACKAGED_FIRST_SAVE_OK', vscode.env.appName, project);
+            return;
+        }
         if (!history) {
             const folder = vfs.root.rootFolder[0];
             const bib = {_type:'doc', _id:'bib', name:'papers.bib',
@@ -168,6 +232,33 @@ async function checkCollaboration(vscode, packagedRequire, history, bridge) {
             }
             console.log('PACKAGED_REFERENCES_OK', vscode.env.appName);
         }
+        if (history && bridge.server) {
+            // The second fixture has never been opened or shared. Reuse the
+            // already-discovered server just as a new chat in this window can.
+            const {AgentFileAccess} = packagedRequire('./out/core/agentEditing');
+            const proto = AgentFileAccess.prototype;
+            const {workspaceRoot, confirm} = proto;
+            const coldClient = await connectAgent(bridge.server);
+            try {
+                assert.ok(!vscode.workspace.textDocuments.some(d => d.uri.toString() === uri.toString()));
+                proto.workspaceRoot = () => uri.with({path: '/Example-' + project});
+                proto.confirm = async () => true;
+                // Exercise the native Quick Pick with the fixture's only document.
+                const named = await acceptFixturePick(vscode, coldClient.request('tools/call', {
+                    name: 'overleaf_read', arguments: {pick: true},
+                }));
+                assert.ok(!named.isError, named.content[0].text);
+                assert.equal(JSON.parse(named.content[0].text).text, snapshot.content);
+                assert.ok(vscode.window.visibleTextEditors.some(e => e.document.uri.toString() === uri.toString()));
+                console.log('PACKAGED_AGENT_OPEN_OK', vscode.env.appName, project);
+                assert.equal(await acceptFixturePick(vscode,
+                    vscode.commands.executeCommand('overleaf-workshop.pickAgentFile')), 'chat-requested');
+                console.log('PACKAGED_AGENT_PICKER_OK', vscode.env.appName, project);
+            } finally {
+                Object.assign(proto, {workspaceRoot, confirm});
+                coldClient.close();
+            }
+        }
         const document = await vscode.workspace.openTextDocument(uri);
         const editor = await vscode.window.showTextDocument(document);
         assert.equal(document.getText(), 'one two three');
@@ -186,6 +277,18 @@ async function checkCollaboration(vscode, packagedRequire, history, bridge) {
         }
         assert.equal(document.getText(), 'TSRone two three');
         assert.equal(document.isDirty, false);
+        // The picker can transfer focus to Agent chat asynchronously. A real
+        // right-click share starts in the source editor after OT settles.
+        const readyBy = Date.now() + 5000;
+        while (!vfs.agentEditBasis(document) && Date.now() < readyBy) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        assert.ok(vfs.agentEditBasis(document), 'remote refresh did not establish an editable revision');
+        if (vscode.window.activeTextEditor !== editor) {
+            console.log('Restoring source focus after chat attachment', project);
+            await vscode.window.showTextDocument(document, {preserveFocus: false});
+        }
+        assert.ok(vscode.window.activeTextEditor === editor, 'fixture editor must have focus before sharing');
         editor.selection = new vscode.Selection(0, 7, 0, 10);
         let target;
         if (vscode.cursor?.mcp?.registerServer) {
@@ -203,8 +306,8 @@ async function checkCollaboration(vscode, packagedRequire, history, bridge) {
             }
             client = await connectAgent(bridge.server);
             target = {
-                async read() {
-                    const result = await client.request('tools/call', {name: 'overleaf_read', arguments: {}});
+                async read(file) {
+                    const result = await client.request('tools/call', {name: 'overleaf_read', arguments: {file}});
                     if (result.isError) { throw new Error(result.content[0].text); }
                     return JSON.parse(result.content[0].text);
                 },
@@ -218,6 +321,13 @@ async function checkCollaboration(vscode, packagedRequire, history, bridge) {
             };
         } else {
             target = new AgentEditor(document, editor.selection, vfs);
+        }
+        if (client) {
+            const blocked = await client.request('tools/call', {name: 'overleaf_read', arguments: {pick: true}});
+            assert.ok(blocked.isError);
+            assert.match(blocked.content[0].text, /right-click share/);
+            await assert.rejects(target.read('other.tex'), /right-click share/);
+            assert.equal((await target.read('test.txt')).scope, 'selection');
         }
         const read = await target.read();
         assert.equal(read.text, 'two');
@@ -248,6 +358,30 @@ async function checkCollaboration(vscode, packagedRequire, history, bridge) {
         assert.equal(document.isDirty, false);
         assert.equal(submissions, client ? 2 : 1);
         if (!history) {
+            // A collaborator can send the next revision as soon as our
+            // operation commits, before our local save promise has settled.
+            const initial = snapshot.content;
+            const sent = submissions;
+            const normalApply = socket.applyOtUpdate;
+            socket.applyOtUpdate = async (...args) => {
+                await normalApply(...args);
+                insert('remote ');
+                await vfs.documentRemoteUpdateQueues.get(doc._id);
+                socket.applyOtUpdate = normalApply;
+            };
+            assert.ok(await editor.edit(edit => edit.insert(document.positionAt(initial.length), ' local')));
+            const until = Date.now() + 10000;
+            while ((submissions === sent || vfs.documentWrites.size) && Date.now() < until) {
+                await new Promise(resolve => setTimeout(resolve, 20));
+            }
+            assert.ok(await editor.edit(edit => edit.insert(document.positionAt(document.getText().length), ' more')));
+            const saved = await document.save();
+            assert.equal(saved, true, 'save after a collaborator edit immediately following ACK');
+            assert.equal(document.getText(), 'remote ' + initial + ' local more');
+            assert.equal(snapshot.content, document.getText());
+            assert.equal(submissions, sent + 2);
+            assert.equal(document.isDirty, false);
+            console.log('PACKAGED_CONCURRENT_SAVE_OK', vscode.env.appName);
             const { SocketRequestError } = packagedRequire('./out/api/socketRequest');
             const apply = socket.applyOtUpdate;
             const append = text => editor.edit(edit => edit.insert(document.positionAt(document.getText().length), text));
@@ -293,6 +427,45 @@ async function checkCollaboration(vscode, packagedRequire, history, bridge) {
                 console.log('PACKAGED_RECONNECT_OK', vscode.env.appName, {reload});
             }
         }
+        if (client) {
+            // Supply the fixture project and simulate the modal button only.
+            // Requests still traverse stdio, the registered tools and the live editor.
+            const { AgentFileAccess } = packagedRequire('./out/core/agentEditing');
+            const proto = AgentFileAccess.prototype;
+            const {workspaceRoot, confirm} = proto;
+            let prompts = 0;
+            proto.workspaceRoot = () => uri.with({path: '/Example-' + project});
+            proto.confirm = async (resource, file) => {
+                assert.equal(resource.toString(), uri.toString());
+                assert.equal(file, 'test.txt');
+                return ++prompts > 1;
+            };
+            try {
+                await assert.rejects(target.read('test.txt'), /denied/);
+                const named = await target.read('test.txt');
+                assert.equal(named.scope, 'file');
+                assert.equal(named.text, snapshot.content);
+                const expected = named.text.replace('中文', '改写');
+                await target.replace(named.revision, '中文', '改写');
+                assert.equal(snapshot.content, expected);
+                assert.equal((await target.read('test.txt')).text, expected);
+                assert.equal(prompts, 2);
+                assert.equal(await document.save(), true);
+                await vscode.commands.executeCommand('overleaf-workshop.stopAgentEditing');
+                await target.read('test.txt');
+                assert.equal(prompts, 3);
+                const tab = vscode.window.tabGroups.all.flatMap(group => group.tabs)
+                    .find(tab => tab.input?.uri?.toString() === uri.toString());
+                assert.ok(tab);
+                assert.ok(await vscode.window.tabGroups.close(tab));
+                proto.confirm = async () => false;
+                await assert.rejects(target.read('test.txt'), /denied/);
+                await vscode.commands.executeCommand('overleaf-workshop.stopAgentEditing');
+                console.log('PACKAGED_AGENT_FILE_OK', vscode.env.appName, project);
+            } finally {
+                Object.assign(proto, {workspaceRoot, confirm});
+            }
+        }
         console.log('PACKAGED_COLLABORATION_OK', vscode.env.appName, project);
     } finally {
         client?.close();
@@ -322,7 +495,10 @@ async function connectAgent(server) {
         assert.ok(hello.capabilities.tools);
         assert.match(hello.instructions, /overleaf_read and overleaf_replace/);
         child.stdin.write(JSON.stringify({jsonrpc: '2.0', method: 'notifications/initialized'}) + '\n');
-        assert.deepEqual((await request('tools/list')).tools.map(tool => tool.name), ['overleaf_read', 'overleaf_replace']);
+        const {tools} = await request('tools/list');
+        assert.deepEqual(tools.map(tool => tool.name), ['overleaf_read', 'overleaf_replace']);
+        assert.equal(tools[0].inputSchema.properties.file.type, 'string');
+        assert.equal(tools[0].inputSchema.properties.pick.type, 'boolean');
         return {request, close() { clearTimeout(timeout); child.kill(); }};
     } catch (error) {
         clearTimeout(timeout);
@@ -410,6 +586,7 @@ exports.run = async function () {
     assert.ok(commands.includes('overleaf-workshop.projectManager.addServer'));
     assert.ok(commands.includes('remoteFileSystem.prefetch'));
     assert.ok(commands.includes('overleaf-workshop.remoteFileSystem.reloadRemote'));
+    assert.ok(commands.includes('overleaf-workshop.copyLineAsText'));
     assert.ok(commands.includes('overleaf-workshop.shareWithAgent'));
     assert.ok(commands.includes('overleaf-workshop.stopAgentEditing'));
     await checkAgentTransport(packagedRequire);
@@ -430,6 +607,11 @@ exports.run = async function () {
         onDiscovery(ready);
     });
     try {
+        for (const history of [false, true]) {
+            for (const timing of ['immediate', 'after-ack', 'paste']) {
+                await checkCollaboration(vscode, packagedRequire, history, bridge, timing);
+            }
+        }
         await checkCollaboration(vscode, packagedRequire, false, bridge);
         await checkCollaboration(vscode, packagedRequire, true, bridge);
     } finally {

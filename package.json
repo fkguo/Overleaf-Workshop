@@ -2,7 +2,7 @@
   "name": "overleaf-workshop",
   "displayName": "%extension.displayName%",
   "description": "%extension.description%",
-  "version": "0.16.5",
+  "version": "0.16.6",
   "icon": "resources/icons/app_icon.png",
   "author": {
     "name": "iamhyc",
@@ -115,6 +115,16 @@
       }
     ],
     "commands": [
+      {
+        "command": "overleaf-workshop.copyLineAsText",
+        "title": "Copy Current Line as Plain Text",
+        "category": "Overleaf Workshop"
+      },
+      {
+        "command": "overleaf-workshop.pickAgentFile",
+        "title": "Add Overleaf File to Grok Build Agent",
+        "category": "Overleaf Workshop"
+      },
       {
         "command": "overleaf-workshop.shareWithAgent",
         "title": "Share Selection or File with Grok Build Agent",
@@ -415,6 +425,17 @@
     ],
     "keybindings": [
       {
+        "key": "cmd+c",
+        "command": "overleaf-workshop.copyLineAsText",
+        "when": "isMac && editorTextFocus && resourceScheme == overleaf-workshop && !editorHasSelection && !editorHasMultipleSelections && config.editor.emptySelectionClipboard && config.overleaf-workshop.copyLineAsText.enabled"
+      },
+      {
+        "key": "ctrl+shift+2",
+        "mac": "cmd+shift+2",
+        "command": "overleaf-workshop.pickAgentFile",
+        "when": "overleaf-workshop.agentProject && composerFocused && !inQuickOpen"
+      },
+      {
         "key": "ctrl+alt+b",
         "mac": "cmd+alt+b",
         "command": "overleaf-workshop.compileManager.compile",
@@ -442,6 +463,12 @@
     "configuration": {
       "title": "%extension.displayName%",
       "properties": {
+        "overleaf-workshop.copyLineAsText.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "On macOS, copy an unselected Overleaf line as plain text with Cmd+C so Cmd+V inserts it at the cursor. Selected text and multiple cursors keep their usual behavior."
+        },
         "overleaf-workshop.compileOnSave.enabled": {
           "type": "boolean",
           "default": true,
@@ -606,6 +633,14 @@
         }
       ],
       "commandPalette": [
+        {
+          "command": "overleaf-workshop.copyLineAsText",
+          "when": "false"
+        },
+        {
+          "command": "overleaf-workshop.pickAgentFile",
+          "when": "overleaf-workshop.agentProject"
+        },
         {
           "command": "overleaf-workshop.shareWithAgent",
           "when": "overleaf-workshop.agentAvailable && resourceScheme == overleaf-workshop"

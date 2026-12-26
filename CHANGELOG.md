@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.6] - 2026-12-26
+
+### Added
+
+- Choose remote text files in Grok Build Agent chat with **Cmd+Shift+2** on macOS or **Ctrl+Shift+2** on Windows and Linux. Search by filename or folder, or ask **@overleaf-workshop** to open the picker.
+- Grant read and edit access to individual files in a trusted project. Access applies to all Agent chats in the window. Close a file to revoke its access or click **Sharing** to stop all sharing. Right-clicking to share a selection replaces previous grants and limits edits to that selection.
+
+### Fixed
+
+- Prevent a false **File Modified Since** prompt when saving immediately after opening a remote document.
+- Keep incoming collaborator edits flowing when they arrive just after Overleaf confirms a local change. Preserve typing that overlaps a remote editor update when the editor rejects the outdated update.
+- On macOS, **Cmd+C** with one cursor and no selection copies the current Overleaf line as plain text so **Cmd+V** inserts it at the cursor. Turn off `overleaf-workshop.copyLineAsText.enabled` to restore whole-line paste.
+
 ## [0.16.5] - 2026-12-22
 
 ### Added

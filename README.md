@@ -62,16 +62,27 @@ Type `\eqref{` to see equations first. In an `align` environment, each suggestio
 
 Search by label, formula text, caption, heading or source filename. The suggestion details show the source location when available. Selecting a result replaces just the current label, including in a comma-separated `\cref{...}` list.
 
+### Copying a line on macOS
+
+In a remote Overleaf document, press **Cmd+C** with one cursor and no selection to copy the line as plain text. **Cmd+V** inserts it at the cursor. Indentation is preserved and the final line break is omitted. An empty line copies a single newline. Disable `overleaf-workshop.copyLineAsText.enabled` to restore the editor’s whole-line behavior.
+
 ### Editing with the Grok Build Agent
 
-In a trusted Grok Build (formerly Cursor) window, open the intended Agent chat, then open a remote Overleaf text document and wait for your edits to sync.
+Open one remote Overleaf project in a trusted Grok Build (formerly Cursor) window. To add a file while drafting a message, press **Cmd+Shift+2** on macOS or **Ctrl+Shift+2** on Windows and Linux in Agent chat. You can also run **Overleaf Workshop: Add Overleaf File to Grok Build Agent** from the Command Palette. Search by filename or folder and select a result. Check the draft for the file and the `Overleaf-Tools.md` note before sending.
 
-1. Select a passage, or clear the selection to share the whole file. Right-click in the editor and choose **Share Selection or File with Grok Build Agent**.
-2. Check the draft for the file or selection and the short `Overleaf-Tools.md` note. Sharing does not send a message. The status bar shows **Waiting for MCP** until Grok Build requests the tool list, then **Sharing** with the file and, for a selection, its line range.
-3. Ask the Agent to use `overleaf_read` and `overleaf_replace` for your edit. **Edits are sent to Overleaf immediately.** A workspace path such as `/MyPaper` is virtual. Local file tools cannot open it. If the tools are missing, check that Overleaf Workshop is enabled in MCP settings, open a new Agent chat and share again.
-4. Click the sharing indicator to stop. Closing the document also ends access. The tools stay registered in the window but cannot read or edit anything until you share again. Sharing another passage or file replaces the previous target. Remove any existing attachments from the chat draft separately.
+Grok Build's regular `@` file menu filters out virtual Overleaf files. You can still select the **overleaf-workshop** MCP server there and ask the Agent to open the picker. For example:
 
-The Agent must read the current text before replacing a unique passage. If the document changes in the meantime, have the Agent read it again. If a collaborator edits the selection itself, select the updated passage and share it again.
+> @overleaf-workshop Let me choose the file, then shorten its second paragraph and keep all citation keys.
+
+The Agent can open the picker with `overleaf_read({"pick":true})` or request an exact path with `overleaf_read({"file":"sections/intro.tex"})`. Only the local picker sees the list of files.
+
+Check the server, project and path in the permission dialog before choosing **Allow File**. The extension opens the document and grants read and edit access to **all Agent chats in this window**. Each additional file requires separate approval. **Edits go live to collaborators immediately.**
+
+Close a file to revoke its access, or click **Sharing** in the status bar to revoke all access. Hover over the indicator to see the paths. Revoking access cannot remove text already included in a chat.
+
+To limit access to one passage, select it in the remote editor and right-click **Share Selection or File with Grok Build Agent**. An empty selection shares the whole file. This replaces all previous grants and requests a chat attachment with the `Overleaf-Tools.md` note. Check the draft before sending. Stop this share before requesting other files by name.
+
+If the tools are missing, check Overleaf Workshop in MCP settings and start a new Agent chat. Ask the Agent to use `overleaf_read` with the `file` argument (use `{}` for a right-click selection), followed by `overleaf_replace` for one unique passage. Local file tools cannot open virtual paths such as `/MyPaper`. Have the Agent read again before each edit. If a collaborator changes a shared selection, select and share it again.
 
 ### Compilation and PDF navigation
 

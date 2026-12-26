@@ -11,11 +11,24 @@ import { LocalReplicaSCMProvider } from './scm/localReplicaSCM';
 
 let activeRemoteFileSystemProvider: RemoteFileSystemProvider | undefined;
 
+// Native whole-line copy marks the clipboard for insertion above the target
+// line. Copy only the line text, leaving paste, undo and OT to the editor.
+export function copyLineAsText(editor: vscode.TextEditor | undefined, clipboard: vscode.Clipboard) {
+    if (!editor || editor.document.uri.scheme !== ROOT_NAME
+        || editor.selections.length !== 1 || !editor.selection.isEmpty) {
+        return vscode.commands.executeCommand('editor.action.clipboardCopyAction');
+    }
+    const line = editor.document.lineAt(editor.selection.active.line);
+    return clipboard.writeText(line.text || '\n');
+}
+
 export function activate(context: vscode.ExtensionContext) {
     // Register: [core] RemoteFileSystemProvider
     const remoteFileSystemProvider = new RemoteFileSystemProvider(context);
     activeRemoteFileSystemProvider = remoteFileSystemProvider;
     context.subscriptions.push(registerAgentEditing(remoteFileSystemProvider));
+    context.subscriptions.push(vscode.commands.registerCommand(ROOT_NAME + '.copyLineAsText',
+        () => copyLineAsText(vscode.window.activeTextEditor, vscode.env.clipboard)));
     context.subscriptions.push( ...remoteFileSystemProvider.triggers );
 
     // Register: [core] ProjectManagerProvider on Activitybar
