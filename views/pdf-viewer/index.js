@@ -26,6 +26,9 @@
 
     // @ts-ignore
     const vscode = acquireVsCodeApi();
+    // Only open bytes supplied by the extension. PDF.js otherwise starts a
+    // separate request for its sample document during initialization.
+    window.PDFViewerApplicationOptions?.set('defaultUrl', '');
     let globalPdfViewerState = {
         colorTheme: 'default',
         containerScrollLeft: 0,
@@ -432,6 +435,7 @@
             const message = e.data;
             switch (message.type) {
                 case 'pdfLoadError':
+                    document.getElementById('overleaf-pdf-downloading').hidden = message.downloading !== true;
                     document.getElementById('overleaf-pdf-load-error').hidden = message.failed !== true;
                     break;
                 case 'update':

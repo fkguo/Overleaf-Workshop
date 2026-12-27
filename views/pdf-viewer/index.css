@@ -5,6 +5,25 @@ html, body {
     height: 100%;
 }
 
+@keyframes show-pdf-progress {
+    from { visibility: hidden; }
+    to { visibility: visible; }
+}
+
+#overleaf-pdf-downloading:not([hidden]) {
+    position: absolute;
+    z-index: 10000;
+    top: 40px;
+    right: 16px;
+    padding: 5px 10px;
+    border-radius: 4px;
+    pointer-events: none;
+    font: 13px sans-serif;
+    background: var(--vscode-editorWidget-background, #333);
+    color: var(--vscode-foreground, white);
+    animation: show-pdf-progress 1ms 350ms backwards;
+}
+
 #overleaf-pdf-load-error:not([hidden]) {
     position: absolute;
     z-index: 10000;

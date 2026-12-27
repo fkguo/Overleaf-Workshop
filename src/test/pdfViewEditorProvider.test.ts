@@ -208,6 +208,93 @@ describe('PdfDocument refresh generations', () => {
         assert.ok(controllerIndex > lifecycleIndex);
     });
 
+    it('retries a transient compiled PDF read without publishing an intermediate error', async () => {
+        const doc = new PdfDocument({scheme: 'overleaf-workshop'} as any);
+        const states: boolean[][] = [];
+        doc.onDidChangeLoadState(() => states.push([doc.downloading, doc.loadFailed]));
+        let reads = 0;
+        readFile = async () => {
+            if (++reads === 1) { throw new Error('output temporarily unavailable'); }
+            return new Uint8Array([4, 5]);
+        };
+        assert.deepEqual([...await doc.refresh(true)], [4, 5]);
+        assert.equal(reads, 2);
+        assert.deepEqual(states, [[true, false], [false, false]]);
+        assert.equal(doc.generation, 1);
+    });
+
+    it('clears the download indicator when a pending build is invalidated', async () => {
+        const doc = new PdfDocument({scheme: 'overleaf-workshop'} as any);
+        readFile = async () => new Uint8Array([4]);
+        const pending = doc.refresh(true);
+        assert.equal(doc.downloading, true);
+        doc.invalidateRefresh();
+        assert.equal(doc.downloading, false);
+        assert.equal((await pending).byteLength, 0);
+        assert.equal(doc.loadFailed, false);
+    });
+
+    it('cancels a delayed read when a newer build replaces it', async () => {
+        const doc = new PdfDocument({scheme: 'overleaf-workshop'} as any);
+        let reads = 0;
+        readFile = async () => ++reads === 1 ? new Uint8Array() : new Uint8Array([7]);
+        const old = doc.refresh(true);
+        await new Promise(resolve => setImmediate(resolve));
+        await doc.refresh(true);
+        assert.equal((await old).byteLength, 0);
+        assert.equal(reads, 2);
+        assert.deepEqual([...doc.cache], [7]);
+        assert.equal(doc.generation, 1);
+    });
+
+    it('bounds retries and preserves the last downloaded PDF on persistent failure', async () => {
+        const doc = new PdfDocument({scheme: 'overleaf-workshop'} as any);
+        let reads = 0;
+        readFile = async () => ++reads === 1 ? new Uint8Array([6]) : new Uint8Array();
+        await doc.refresh();
+        assert.equal((await doc.refresh(true)).byteLength, 0);
+        assert.equal(reads, 3);
+        assert.deepEqual([...doc.cache], [6]);
+        assert.equal(doc.generation, 1);
+        assert.equal(doc.loadFailed, true);
+    });
+
+    it('resends a queued but unacknowledged update without fetching or resending stale bytes', async () => {
+        const provider = new PdfViewEditorProvider({} as any);
+        (provider as any).getHtmlForWebview = async () => '';
+        const doc = new PdfDocument({scheme: 'overleaf-workshop', path: '/p/.output/output.pdf'} as any);
+        let receive!: (message: any) => void;
+        let dispose!: () => void;
+        const sent: number[] = [];
+        let reads = 0;
+        readFile = async () => new Uint8Array([++reads]);
+        await provider.resolveCustomEditor(doc, {
+            visible: true,
+            webview: {
+                onDidReceiveMessage(listener: any) { receive = listener; },
+                async postMessage(message: any) {
+                    if (message.type === 'update') {
+                        sent.push(message.pdfGeneration);
+                        if (sent.length === 3) { receive({type: 'pdfReceived', pdfGeneration: 2}); }
+                    }
+                    return true;
+                },
+            },
+            onDidDispose(listener: any) { dispose = listener; },
+            onDidChangeViewState() {},
+        } as any);
+        try {
+            receive({type: 'ready'});
+            await doc.refresh();
+            await doc.refresh();
+            receive({type: 'pdfReceived', pdfGeneration: 1});
+            await new Promise(resolve => setTimeout(resolve, 650));
+            assert.deepEqual(sent, [1, 2, 2]);
+            assert.equal(reads, 2);
+            assert.equal(doc.generation, 2);
+        } finally { dispose(); }
+    });
+
     it('resends only the latest missed PDF when a retained preview becomes visible', async () => {
         const provider = new PdfViewEditorProvider({} as any);
         (provider as any).getHtmlForWebview = async () => '';

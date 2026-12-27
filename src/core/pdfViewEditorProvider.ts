@@ -8,6 +8,7 @@ export class PdfDocument implements vscode.CustomDocument {
     private _generation = 0;
     private refreshRequestGeneration = 0;
     loadFailed = false;
+    downloading = false;
     private readonly _onDidChangeLoadState = new vscode.EventEmitter<void>();
     readonly onDidChangeLoadState = this._onDidChangeLoadState.event;
 
@@ -31,39 +32,48 @@ export class PdfDocument implements vscode.CustomDocument {
 
     invalidateRefresh() {
         this.refreshRequestGeneration += 1;
+        if (this.downloading) {
+            this.downloading = false;
+            this._onDidChangeLoadState.fire();
+        }
     }
 
     reportLoadFailure() {
+        this.downloading = false;
         this.loadFailed = true;
         this._onDidChangeLoadState.fire();
     }
 
-    async refresh(): Promise<Uint8Array> {
+    async refresh(retryDownload = false): Promise<Uint8Array> {
         const requestGeneration = ++this.refreshRequestGeneration;
-        try {
-            const content = new Uint8Array(await vscode.workspace.fs.readFile(this.uri));
-            if (requestGeneration !== this.refreshRequestGeneration) {
-                return new Uint8Array();
+        this.downloading = true;
+        this.loadFailed = false;
+        this._onDidChangeLoadState.fire();
+        // A successful compile can precede availability of its output. Retry
+        // the read only, and never carry a retry across a build or tab change.
+        for (let attempt = 0; ; attempt++) {
+            let content: Uint8Array;
+            try {
+                content = new Uint8Array(await vscode.workspace.fs.readFile(this.uri));
+                if (requestGeneration !== this.refreshRequestGeneration) { return new Uint8Array(); }
+                if (!content.byteLength) { throw new Error('Empty PDF response'); }
+            } catch (error) {
+                if (requestGeneration !== this.refreshRequestGeneration) { return new Uint8Array(); }
+                if (!retryDownload || attempt > 0) {
+                    this.reportLoadFailure();
+                    console.warn('Overleaf PDF download failed.', error);
+                    return new Uint8Array();
+                }
+                await new Promise(resolve => setTimeout(resolve, 300));
+                if (requestGeneration !== this.refreshRequestGeneration) { return new Uint8Array(); }
+                continue;
             }
-            if (content.byteLength === 0) {
-                this.loadFailed = true;
-                this._onDidChangeLoadState.fire();
-                return content;
-            }
-            this.loadFailed = false;
+            this.downloading = false;
             this._onDidChangeLoadState.fire();
             this.cache = content;
             this._generation += 1;
             this._onDidChange.fire({content, generation: this._generation});
             return content;
-        } catch (error) {
-            if (requestGeneration !== this.refreshRequestGeneration) { return new Uint8Array(); }
-            this.loadFailed = true;
-            this._onDidChangeLoadState.fire();
-            console.warn('Overleaf PDF download failed.', error);
-            // Keep the last successfully loaded PDF visible. Callers use the
-            // empty result to suppress SyncTeX for this failed refresh.
-            return new Uint8Array();
         }
     }
 }
@@ -103,7 +113,7 @@ export class PdfViewEditorProvider implements vscode.CustomEditorProvider<PdfDoc
     public async resolveCustomEditor(doc: PdfDocument, webviewPanel: vscode.WebviewPanel): Promise<void> {
         EventBus.fire('pdfWillOpenEvent', {uri: doc.uri, doc, webviewPanel});
 
-        const updateLoadState = () => webviewPanel.webview.postMessage({type: 'pdfLoadError', failed: doc.loadFailed});
+        const updateLoadState = () => webviewPanel.webview.postMessage({type: 'pdfLoadError', failed: doc.loadFailed, downloading: doc.downloading});
         const loadStateListener = doc.onDidChangeLoadState(updateLoadState);
 
         // A retained webview can miss a post while hidden and never send
@@ -111,20 +121,30 @@ export class PdfViewEditorProvider implements vscode.CustomEditorProvider<PdfDoc
         let received = 0;
         let disposed = false;
         let deliveryRetry: NodeJS.Timeout | undefined;
-        const updateWebview = (allowRetry = true) => {
+        let deliveryAttempt = 0;
+        const updateWebview = (retry = 0) => {
             const generation = doc.generation;
-            if (disposed || received === generation || !doc.cache.byteLength) { return; }
-            const missed = () => {
-                if (!allowRetry || disposed || generation !== doc.generation ||
-                    received === generation || !webviewPanel.visible) { return; }
+            if (disposed || received === generation || !doc.cache.byteLength || !webviewPanel.visible) { return; }
+            const attempt = ++deliveryAttempt;
+            clearTimeout(deliveryRetry);
+            // postMessage(true) only means the host queued the message. The
+            // preview may still be starting or being restored. Only an ACK
+            // from this generation proves the bytes reached the viewer.
+            const schedule = (delay: number) => {
+                if (disposed || attempt !== deliveryAttempt || received === generation ||
+                    generation !== doc.generation || !webviewPanel.visible) { return; }
                 clearTimeout(deliveryRetry);
                 deliveryRetry = setTimeout(() => {
-                    if (generation === doc.generation && webviewPanel.visible) { updateWebview(false); }
-                }, 150);
+                    if (disposed || attempt !== deliveryAttempt || received === generation ||
+                        generation !== doc.generation || !webviewPanel.visible) { return; }
+                    if (retry < 2) { updateWebview(retry + 1); }
+                    else { console.warn('Overleaf PDF preview did not acknowledge generation', generation); }
+                }, delay);
             };
+            schedule(500 * (retry + 1));
             void webviewPanel.webview.postMessage({
                 type: 'update', content: doc.cache.buffer, pdfGeneration: generation,
-            }).then(sent => { if (!sent) { missed(); } }, missed);
+            }).then(sent => { if (!sent) { schedule(150); } }, () => schedule(150));
         };
 
         const docOnDidChangeListener = doc.onDidChange(() => {
@@ -141,8 +161,10 @@ export class PdfViewEditorProvider implements vscode.CustomEditorProvider<PdfDoc
 
         // register event listeners
         webviewPanel.onDidChangeViewState((e) => {
-            if (e.webviewPanel.visible && received !== doc.generation) {
-                updateWebview();
+            if (!e.webviewPanel.visible) {
+                clearTimeout(deliveryRetry);
+            } else {
+                if (received !== doc.generation) { updateWebview(); }
                 updateLoadState();
             }
             if (e.webviewPanel.active) {
@@ -321,6 +343,7 @@ export class PdfViewEditorProvider implements vscode.CustomEditorProvider<PdfDoc
     <button id="overleaf-sync-to-pdf" type="button" title="Jump to PDF from the TeX cursor" aria-label="Jump to PDF from the TeX cursor">&#8594;</button>
     <button id="overleaf-sync-to-source" type="button" title="Jump to TeX from the visible PDF area" aria-label="Jump to TeX from the visible PDF area">&#8592;</button>
 </div>
+<div id="overleaf-pdf-downloading" role="status" hidden>Updating PDF…</div>
 <div id="overleaf-pdf-load-error" role="status" hidden>
     The PDF could not be downloaded. The last loaded preview, if any, is unchanged.
     <button id="overleaf-pdf-retry" type="button">Retry PDF download</button>

@@ -759,7 +759,7 @@ export class CompileManager {
     ) {
         const pdfPath = `${OUTPUT_FOLDER_NAME}/output.pdf`;
         const recordKey = pdfRecordKey(identifier, pdfPath);
-        const refreshedPdf = await record.doc.refresh();
+        const refreshedPdf = await record.doc.refresh(true);
         // PdfDocument deliberately retains the previous visible PDF when the
         // replacement cannot be downloaded. Never apply the new build's
         // SyncTeX coordinates to that older document.

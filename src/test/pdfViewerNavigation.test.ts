@@ -196,7 +196,10 @@ describe('PDF webview double-click navigation', () => {
         const viewer = await createPdfViewerHarness();
         await viewer.load();
         const previous = viewer.application.pdfDocument;
+        viewer.send({type: 'pdfLoadError', failed: false, downloading: true});
+        assert.equal(viewer.progress.hidden, false);
         viewer.send({type: 'pdfLoadError', failed: true});
+        assert.equal(viewer.progress.hidden, true);
         assert.equal(viewer.errorBanner.hidden, false);
         assert.equal(viewer.application.pdfDocument, previous);
         viewer.retryDownload();

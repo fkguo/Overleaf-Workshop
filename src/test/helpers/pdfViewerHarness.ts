@@ -47,6 +47,7 @@ export async function createPdfViewerHarness(initialState?: any) {
         hasPointerCapture: (id: number) => capturedPointer === id,
         releasePointerCapture: () => { capturedPointer = undefined; },
     };
+    const progress = {hidden: true};
     const errorBanner = {hidden: true};
     let retryDownload: (() => void) | undefined;
     const viewport = {
@@ -83,6 +84,7 @@ export async function createPdfViewerHarness(initialState?: any) {
             getElementById: (id: string) =>
             id === 'overleaf-sync-navigation' ? navigation :
             id === 'toolbarContainer' ? {getBoundingClientRect: () => ({bottom: 32})} :
+            id === 'overleaf-pdf-downloading' ? progress :
             id === 'overleaf-pdf-load-error' ? errorBanner : id === 'overleaf-pdf-retry' ?
                 {addEventListener: (_name: string, listener: () => void) => { retryDownload = listener; }} :
                 id.startsWith('overleaf-sync-') ?
@@ -115,7 +117,7 @@ export async function createPdfViewerHarness(initialState?: any) {
             (navigationListeners.get(type) ?? listeners.get(type))?.(event);
         },
         resize: (height: number) => { window.innerHeight = height; listeners.get('resize')?.(); },
-        errorBanner, retryDownload: () => retryDownload?.(),
+        progress, errorBanner, retryDownload: () => retryDownload?.(),
         load: async (generation = 1) => { send({type: 'update', content: new Uint8Array([1]), pdfGeneration: generation}); await settle(); },
         doubleClick: (target: any) => listeners.get('dblclick')?.({target, clientX: 220, clientY: 330}),
     };
